@@ -1,0 +1,259 @@
+{
+  "name": "baocode-plugin-codebuddy-code",
+  "version": "0.9.7",
+  "description": "Connect Tencent CodeBuddy Code CLI to BaoCode over ACP with isolated browser OAuth, API key slots, shared models.json custom models, and Credits quota tracking",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/hulisang/baocode-plugin-codebuddy-code#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hulisang/baocode-plugin-codebuddy-code.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hulisang/baocode-plugin-codebuddy-code/issues"
+  },
+  "keywords": [
+    "baocode",
+    "baocode-plugin",
+    "codebuddy",
+    "codebuddy-code",
+    "acp",
+    "tencent"
+  ],
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "icon.svg",
+    "icon-dark.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "@baocode/kernel-sdk": "^0.1.0",
+    "@baocode/kernel-acp": "^0.1.0"
+  },
+  "baocode": {
+    "type": "kernel",
+    "apiVersion": 2,
+    "id": "codebuddy-code",
+    "label": "CodeBuddy Code",
+    "description": {
+      "en": "Tencent CodeBuddy Code CLI over native ACP with isolated browser OAuth sessions, API key slots, shared ~/.codebuddy/models.json custom models, Credits quota, live models, modes, effort, context window, commands, images, and MCP",
+      "zh": "通过原生 ACP 接入腾讯 CodeBuddy Code CLI，强制独立浏览器 OAuth 会话链与 API Key 多槽位切换，共享本机 ~/.codebuddy/models.json 自定义模型源，支持 Credits 额度、模型倍率、权限模式、推理强度、上下文窗口、命令、图片与 MCP"
+    },
+    "entry": "./src/index.ts",
+    "icon": {
+      "svg": "./icon.svg",
+      "svgDark": "./icon-dark.svg"
+    },
+    "capabilities": [
+      "model",
+      "mode",
+      "permission",
+      "effort",
+      "contextSize",
+      "commands",
+      "context",
+      "usage",
+      "images",
+      "watchEdits",
+      "mcp",
+      "catalog",
+      "quota",
+      "accounts",
+      "auth",
+      "actions",
+      "statusPanel"
+    ],
+    "accounts": {
+      "strategies": [
+        "manual",
+        "fill-first",
+        "round-robin",
+        "most-remaining"
+      ],
+      "defaultStrategy": "manual",
+      "canToggle": true,
+      "canActivate": true,
+      "canRename": true,
+      "canReorder": true,
+      "supportsConcurrent": true
+    },
+    "actions": [
+      {
+        "id": "addOAuth",
+        "label": {
+          "en": "Sign in with Browser",
+          "zh": "浏览器登录新账号"
+        },
+        "icon": "account",
+        "style": "primary"
+      },
+      {
+        "id": "addApiKey",
+        "label": {
+          "en": "Add API Key",
+          "zh": "添加 API Key"
+        },
+        "icon": "key",
+        "style": "default"
+      },
+      {
+        "id": "addCustomProvider",
+        "label": {
+          "en": "Add custom model",
+          "zh": "添加自定义模型"
+        },
+        "icon": "server",
+        "style": "default"
+      },
+      {
+        "id": "refreshModels",
+        "label": {
+          "en": "Refresh models",
+          "zh": "刷新模型"
+        },
+        "icon": "refresh",
+        "style": "default"
+      },
+      {
+        "id": "refreshQuota",
+        "label": {
+          "en": "Refresh quota",
+          "zh": "刷新额度"
+        },
+        "icon": "refresh",
+        "style": "default"
+      },
+      {
+        "id": "toggleQuotaDetails",
+        "label": {
+          "en": "Expand / collapse quota details",
+          "zh": "展开 / 收起额度明细"
+        },
+        "icon": "pulse",
+        "style": "default"
+      },
+      {
+        "id": "dailyCheckin",
+        "label": {
+          "en": "Daily check-in",
+          "zh": "每日签到"
+        },
+        "icon": "sparkles",
+        "style": "default"
+      }
+    ],
+    "platforms": [
+      "macos",
+      "windows",
+      "linux"
+    ],
+    "cli": {
+      "binary": "codebuddy",
+      "alternates": [
+        "codebuddy-code",
+        "cbc"
+      ],
+      "installCommand": "npm install -g @tencent-ai/codebuddy-code",
+      "homepage": "https://cnb.cool/codebuddy/codebuddy-code",
+      "loginHint": {
+        "en": "Sign in via browser OAuth in the Plugins panel (creates an independent session chain; local CLI credentials are never reused), or add an API key slot.",
+        "zh": "在插件面板中通过浏览器 OAuth 登录新账号（生成独立会话链，不复用本机 CLI 凭证），或添加 API Key 槽位。"
+      }
+    },
+    "configSchema": {
+      "binaryPath": {
+        "type": "string",
+        "title": {
+          "en": "CLI path",
+          "zh": "CLI 路径"
+        },
+        "description": {
+          "en": "Optional path to the codebuddy executable.",
+          "zh": "可选的 codebuddy 可执行文件路径。"
+        },
+        "pathKind": "file"
+      },
+      "extraArgs": {
+        "type": "string",
+        "title": {
+          "en": "Extra CLI arguments",
+          "zh": "额外启动参数"
+        },
+        "description": {
+          "en": "Optional arguments appended when launching CodeBuddy ACP (e.g. --setting-sources user,project).",
+          "zh": "启动 CodeBuddy ACP 时附加的额外参数（例如 --setting-sources user,project）。"
+        }
+      },
+      "environment": {
+        "type": "enum",
+        "title": {
+          "en": "Fallback region / edition",
+          "zh": "默认区域 / 版本"
+        },
+        "description": {
+          "en": "Fallback CODEBUDDY_INTERNET_ENVIRONMENT used only when no managed account slot is active.",
+          "zh": "仅在没有启用托管账号槽位时生效的默认 CODEBUDDY_INTERNET_ENVIRONMENT。"
+        },
+        "enum": [
+          "default",
+          "internal",
+          "ioa",
+          "cloudhosted",
+          "selfhosted"
+        ],
+        "enumLabels": {
+          "default": {
+            "en": "Default / International",
+            "zh": "默认 / 国际版"
+          },
+          "internal": {
+            "en": "China (internal)",
+            "zh": "国内版 (internal)"
+          },
+          "ioa": {
+            "en": "iOA",
+            "zh": "iOA 企业版"
+          },
+          "cloudhosted": {
+            "en": "Dedicated (cloudhosted)",
+            "zh": "专有云 (cloudhosted)"
+          },
+          "selfhosted": {
+            "en": "Self-hosted",
+            "zh": "私有化部署 (selfhosted)"
+          }
+        },
+        "default": "default"
+      },
+      "apiKey": {
+        "type": "string",
+        "title": {
+          "en": "Fallback API key",
+          "zh": "默认 API 密钥"
+        },
+        "description": {
+          "en": "Optional fallback CODEBUDDY_API_KEY used only when no managed account slot is active.",
+          "zh": "仅在没有托管账号槽位时生效的默认 CODEBUDDY_API_KEY。"
+        },
+        "secret": true
+      },
+      "authToken": {
+        "type": "string",
+        "title": {
+          "en": "Fallback auth token",
+          "zh": "默认认证令牌"
+        },
+        "description": {
+          "en": "Optional fallback CODEBUDDY_AUTH_TOKEN used only when no managed account slot is active.",
+          "zh": "仅在没有托管账号槽位时生效的默认 CODEBUDDY_AUTH_TOKEN。"
+        },
+        "secret": true
+      }
+    }
+  }
+}
