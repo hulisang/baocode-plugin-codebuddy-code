@@ -17,9 +17,21 @@
 
 ### 1. 安装 CodeBuddy Code CLI
 
+推荐使用官方原生安装脚本（独立二进制，无需依赖 Node.js，安装和启动更快）：
+
+**macOS / Linux：**
+
 ```bash
-npm install -g @tencent-ai/codebuddy-code
+curl -fsSL https://www.codebuddy.cn/cli/install.sh | bash
 ```
+
+**Windows（PowerShell）：**
+
+```powershell
+irm https://www.codebuddy.cn/cli/install.ps1 | iex
+```
+
+安装完成后运行 `codebuddy --version` 验证（也可以通过 `npm install -g @tencent-ai/codebuddy-code` 安装）。
 
 ### 2. 在 BaoCode 中安装插件
 
