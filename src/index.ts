@@ -21,10 +21,12 @@ import { fetchQuotaForAuthFile, registerKnownModels } from "./quota.ts";
 import {
   buildStatusPanel,
   createAccountsHandler,
+  ensureTravelScheduler,
   publishActiveQuota,
   runAddApiKeyFlow,
   runAddCustomProviderFlow,
   runAddOAuthInteractiveFlow,
+  runCatTravelFlow,
   runDailyCheckinFlow,
   runEditCustomModelFlow,
   runRemoveCustomModelFlow,
@@ -158,7 +160,12 @@ export default {
   ...baseKernel,
   capabilities: [...CAPABILITIES],
 
+  async warm(ctx: ExtendedHost) {
+    ensureTravelScheduler(ctx, { triggerNow: true });
+  },
+
   async checkHealth(ctx: ExtendedHost) {
+    ensureTravelScheduler(ctx);
     const executable = resolveExecutable(ctx);
     if (!executable) {
       return {
@@ -260,6 +267,7 @@ export default {
   },
 
   async getQuota(ctx: ExtendedHost) {
+    ensureTravelScheduler(ctx);
     const store = accountStoreFor(ctx);
     const active = store.selectAccount(null, false);
     if (!active) {
@@ -407,6 +415,56 @@ export default {
         const accountId = id.slice("dailyCheckin:".length).trim();
         return await runDailyCheckinFlow(ctx, signal, accountId);
       }
+      if (id === "catTravel") {
+        const accountId =
+          typeof params?.accountId === "string" ? params.accountId : null;
+        const locationId =
+          typeof params?.locationId === "number" ? params.locationId : null;
+        return await runCatTravelFlow(ctx, signal, {
+          accountId,
+          mode: "smart",
+          locationId,
+          skipPicker: params?.skipPicker === true,
+        });
+      }
+      if (id === "catTravelDepart") {
+        const accountId =
+          typeof params?.accountId === "string" ? params.accountId : null;
+        const locationId =
+          typeof params?.locationId === "number" ? params.locationId : null;
+        return await runCatTravelFlow(ctx, signal, {
+          accountId,
+          mode: "depart",
+          locationId,
+          skipPicker: params?.skipPicker === true,
+        });
+      }
+      if (id.startsWith("catTravelDepart:")) {
+        const accountId = id.slice("catTravelDepart:".length).trim();
+        const locationId =
+          typeof params?.locationId === "number" ? params.locationId : null;
+        return await runCatTravelFlow(ctx, signal, {
+          accountId,
+          mode: "depart",
+          locationId,
+          skipPicker: params?.skipPicker === true,
+        });
+      }
+      if (id === "catTravelClaim") {
+        const accountId =
+          typeof params?.accountId === "string" ? params.accountId : null;
+        return await runCatTravelFlow(ctx, signal, {
+          accountId,
+          mode: "claim",
+        });
+      }
+      if (id.startsWith("catTravelClaim:")) {
+        const accountId = id.slice("catTravelClaim:".length).trim();
+        return await runCatTravelFlow(ctx, signal, {
+          accountId,
+          mode: "claim",
+        });
+      }
       if (id.startsWith("editCustomModel:")) {
         const modelId = id.slice("editCustomModel:".length).trim();
         return await runEditCustomModelFlow(ctx, modelId);
@@ -441,6 +499,7 @@ export default {
       accountId?: string;
     },
   ) {
+    ensureTravelScheduler(ctx.host as ExtendedHost);
     const resolved = await resolveEnvForAccount(
       ctx.host as ExtendedHost,
       ctx.accountId ?? null,

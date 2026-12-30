@@ -6,6 +6,7 @@ import {
   formatEditionLabel,
   formatTokenLabel,
   listUserCustomModels,
+  localDateStamp,
   normalizeEnvironment,
   normalizeReasoningEffort,
   parseContextWindowSpec,
@@ -17,6 +18,7 @@ import {
   updateCustomModelInUserFile,
   upsertCustomModelsInUserFile,
   VALID_REASONING_EFFORTS,
+  type AccountSlot,
   type CodeBuddyEnvironment,
   type HostLike,
   type ReasoningEffort,
@@ -35,6 +37,19 @@ import {
   type CheckinStatus,
   type QuotaSummary,
 } from "./quota.ts";
+import {
+  claimCatTravel,
+  departCatTravel,
+  effectiveTravelState,
+  fetchTravelSnapshot,
+  formatClockTime,
+  formatLocationOptionLabel,
+  formatRemainingDuration,
+  formatTravelReward,
+  pickBestTravelLocation,
+  type TravelLocation,
+  type TravelStatus,
+} from "./travel.ts";
 
 const INSTALL_COMMAND = "npm install -g @tencent-ai/codebuddy-code";
 
@@ -262,6 +277,7 @@ function collectEffortToggles(values: PromptFormValues): ReasoningEffort[] {
 
 export interface ExtendedHost extends HostLike {
   openUrl?: (url: string) => Promise<void> | void;
+  onConfigUpdated?: (cb: () => void) => void;
   promptInput?: PromptInputFn;
   promptForm?: PromptFormFn;
   reportAccountsUpdated?: (snapshot: unknown) => void;
@@ -1610,6 +1626,1282 @@ export async function runDailyCheckinFlow(
   };
 }
 
+export function isAutoClaimTravelEnabled(host: HostLike): boolean {
+  return host.config.autoClaimTravel !== false;
+}
+
+export function isAutoDepartTravelEnabled(host: HostLike): boolean {
+  return host.config.autoDepartTravel === true;
+}
+
+function syncTravelStatusToSlot(
+  store: ReturnType<typeof accountStoreFor>,
+  slotId: string,
+  status: TravelStatus,
+): void {
+  store.updateSlotTravel(slotId, {
+    available: status.available,
+    hasBuddy: status.hasBuddy,
+    buddyName: status.buddyName,
+    state: status.state,
+    locationName: status.locationName,
+    arriveAt: status.arriveAt > 0 ? status.arriveAt : null,
+    rewardType: status.rewardAmount > 0 ? status.rewardType : null,
+    rewardAmount: status.rewardAmount > 0 ? status.rewardAmount : null,
+    dailyLimitReached: status.dailyLimitReached,
+  });
+}
+
+interface TravelCardItem {
+  slotId: string;
+  slotLabel: string;
+  isActive: boolean;
+  editionLabel: string | null;
+  travel: TravelStatus | null;
+  error: string | null;
+}
+
+function buildMergedTravelCard(items: TravelCardItem[], host: ExtendedHost) {
+  if (items.length === 0) return null;
+
+  const eligibleItems = items.filter(
+    (item) => item.travel?.available === true && item.travel.hasBuddy === true,
+  );
+  const noBuddyItems = items.filter(
+    (item) => item.travel?.available === true && item.travel.hasBuddy === false,
+  );
+  const unavailableItems = items.filter(
+    (item) => item.travel !== null && item.travel.available === false,
+  );
+  const errorItems = items.filter((item) => item.travel === null);
+
+  // Hide card completely when no account supports cat travel (e.g. overseas-only setup)
+  if (
+    eligibleItems.length === 0 &&
+    noBuddyItems.length === 0 &&
+    errorItems.length === 0
+  ) {
+    return null;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const stateOf = (tr: TravelStatus) =>
+    effectiveTravelState(tr.state, tr.arriveAt, Math.max(nowSec, tr.serverNow));
+
+  const claimableItems = eligibleItems.filter(
+    (i) => stateOf(i.travel!) === "arrived",
+  );
+  const departableItems = eligibleItems.filter(
+    (i) => stateOf(i.travel!) === "idle" && !i.travel!.dailyLimitReached,
+  );
+  const travelingItems = eligibleItems.filter(
+    (i) => stateOf(i.travel!) === "traveling",
+  );
+  const doneItems = eligibleItems.filter(
+    (i) => stateOf(i.travel!) === "idle" && i.travel!.dailyLimitReached,
+  );
+
+  const autoClaim = isAutoClaimTravelEnabled(host);
+  const autoDepart = isAutoDepartTravelEnabled(host);
+
+  const subtitleEn: string[] = [];
+  const subtitleZh: string[] = [];
+  if (autoClaim) {
+    subtitleEn.push("Auto-claim on");
+    subtitleZh.push("到点自动领奖开");
+  } else {
+    subtitleEn.push("Auto-claim off");
+    subtitleZh.push("到点自动领奖关");
+  }
+  if (autoDepart) {
+    subtitleEn.push("Daily auto-depart on");
+    subtitleZh.push("每日自动派出开");
+  }
+  if (noBuddyItems.length > 0 && eligibleItems.length > 0) {
+    const names = noBuddyItems.map((i) => i.slotLabel).join(", ");
+    subtitleEn.push(`${noBuddyItems.length} without Buddy (${names})`);
+    subtitleZh.push(`已折叠 ${noBuddyItems.length} 个未领养 Buddy 账号（${names}）`);
+  }
+  if (unavailableItems.length > 0) {
+    subtitleEn.push(`${unavailableItems.length} unavailable folded`);
+    subtitleZh.push(`已折叠 ${unavailableItems.length} 个无活动账号`);
+  }
+
+  const badge =
+    claimableItems.length > 0
+      ? {
+          label: t(
+            `${claimableItems.length} ready to claim`,
+            `${claimableItems.length} 个待领奖`,
+          ),
+          tone: "accent" as const,
+        }
+      : departableItems.length > 0
+        ? {
+            label: t(
+              `${departableItems.length} ready to send`,
+              `${departableItems.length} 个可派出`,
+            ),
+            tone: "accent" as const,
+          }
+        : travelingItems.length > 0
+          ? {
+              label: t("Traveling", "旅行中"),
+              tone: "info" as const,
+            }
+          : eligibleItems.length > 0 && doneItems.length === eligibleItems.length
+            ? {
+                label: t("Done today", "今日已完成"),
+                tone: "success" as const,
+              }
+            : noBuddyItems.length > 0
+              ? {
+                  label: t("No Buddy", "未领养 Buddy"),
+                  tone: "neutral" as const,
+                }
+              : {
+                  label: t("Unavailable", "查询失败"),
+                  tone: "warning" as const,
+                };
+
+  const rows: Array<Record<string, unknown>> = [
+    ...eligibleItems.map((item) => {
+      const tr = item.travel!;
+      const st = stateOf(tr);
+      const rowLabel = buildAccountRowLabel({
+        slotId: item.slotId,
+        slotLabel: item.slotLabel,
+        isActive: item.isActive,
+        editionLabel: item.editionLabel,
+        checkin: null,
+        error: null,
+      });
+
+      if (st === "arrived") {
+        const enParts = [
+          tr.buddyName,
+          tr.locationName,
+          "Arrived",
+          tr.rewardAmount > 0
+            ? `Claim ${formatTravelReward(tr.rewardType, tr.rewardAmount, false)}`
+            : null,
+        ].filter(Boolean);
+        const zhParts = [
+          tr.buddyName,
+          tr.locationName,
+          "已到达",
+          tr.rewardAmount > 0
+            ? `可领 ${formatTravelReward(tr.rewardType, tr.rewardAmount, true)}`
+            : null,
+        ].filter(Boolean);
+        return {
+          label: rowLabel,
+          value: t(enParts.join(" · "), zhParts.join(" · ")),
+          badge: { label: t("Ready", "待领奖"), tone: "accent" as const },
+          action: {
+            id: `catTravelClaim:${item.slotId}`,
+            icon: "sparkles",
+            style: "primary" as const,
+            label: t("Claim", "领取奖励"),
+          },
+        };
+      }
+
+      if (st === "traveling") {
+        const baseNow = Math.max(nowSec, tr.serverNow);
+        const leftSec = Math.max(0, tr.arriveAt - baseNow);
+        const eta = formatClockTime(tr.arriveAt);
+        const enParts = [
+          tr.buddyName,
+          tr.locationName,
+          tr.arriveAt > 0
+            ? `ETA ${eta} (${formatRemainingDuration(leftSec, false)} left)`
+            : "Traveling",
+          tr.rewardAmount > 0
+            ? `Locked ${formatTravelReward(tr.rewardType, tr.rewardAmount, false)}`
+            : null,
+        ].filter(Boolean);
+        const zhParts = [
+          tr.buddyName,
+          tr.locationName,
+          tr.arriveAt > 0
+            ? `预计 ${eta} 到达（剩余 ${formatRemainingDuration(leftSec, true)}）`
+            : "旅行中",
+          tr.rewardAmount > 0
+            ? `锁定 ${formatTravelReward(tr.rewardType, tr.rewardAmount, true)}`
+            : null,
+        ].filter(Boolean);
+        return {
+          label: rowLabel,
+          value: t(enParts.join(" · "), zhParts.join(" · ")),
+          badge: { label: t("Traveling", "旅行中"), tone: "info" as const },
+        };
+      }
+
+      if (tr.dailyLimitReached) {
+        const enParts = [tr.buddyName, "Completed today"].filter(Boolean);
+        const zhParts = [tr.buddyName, "今日旅行已完成"].filter(Boolean);
+        return {
+          label: rowLabel,
+          value: t(enParts.join(" · "), zhParts.join(" · ")),
+          badge: { label: t("Done", "已完成"), tone: "success" as const },
+        };
+      }
+
+      const best = pickBestTravelLocation(tr.locations);
+      const enParts = [
+        tr.buddyName,
+        best
+          ? `Ready to send (e.g. ${best.name}, ${best.durationHoursMin}-${best.durationHoursMax}h)`
+          : "Ready to send (1-4h, 5-10 Credits)",
+      ].filter(Boolean);
+      const zhParts = [
+        tr.buddyName,
+        best
+          ? `今日可派出（推荐：${best.name}，${best.durationHoursMin}~${best.durationHoursMax}h）`
+          : "今日可派出（1~4h，5~10 积分）",
+      ].filter(Boolean);
+      return {
+        label: rowLabel,
+        value: t(enParts.join(" · "), zhParts.join(" · ")),
+        badge: { label: t("Ready", "可派出"), tone: "accent" as const },
+        action: {
+          id: `catTravelDepart:${item.slotId}`,
+          icon: "sparkles",
+          style: "primary" as const,
+          label: t("Send", "派出旅行"),
+        },
+      };
+    }),
+    ...(eligibleItems.length === 0
+      ? noBuddyItems.map((item) => ({
+          label: buildAccountRowLabel({
+            slotId: item.slotId,
+            slotLabel: item.slotLabel,
+            isActive: item.isActive,
+            editionLabel: item.editionLabel,
+            checkin: null,
+            error: null,
+          }),
+          value: t(
+            "No Buddy adopted yet. Open WorkBuddy Growth Center to unlock your first Buddy.",
+            "尚未领养 Buddy，请先前往 WorkBuddy 成长中心开启盲盒领养猫猫。",
+          ),
+          badge: { label: t("No Buddy", "未领养"), tone: "neutral" as const },
+        }))
+      : []),
+    ...errorItems.map((item) => ({
+      label: buildAccountRowLabel({
+        slotId: item.slotId,
+        slotLabel: item.slotLabel,
+        isActive: item.isActive,
+        editionLabel: item.editionLabel,
+        checkin: null,
+        error: null,
+      }),
+      value: item.error
+        ? { en: item.error, zh: item.error }
+        : t("Could not load cat travel status.", "暂时无法获取猫猫旅行状态。"),
+      badge: { label: t("Error", "异常"), tone: "warning" as const },
+    })),
+  ];
+
+  const actions: Array<Record<string, unknown>> = [];
+  if (claimableItems.length > 1) {
+    actions.push({
+      id: "catTravelClaim",
+      icon: "sparkles",
+      style: "primary" as const,
+      label: t("Claim all rewards", "一键领取全部奖励"),
+    });
+  }
+  if (departableItems.length > 1) {
+    actions.push({
+      id: "catTravelDepart",
+      icon: "sparkles",
+      style: claimableItems.length > 0 ? ("default" as const) : ("primary" as const),
+      label: t("Send all", "一键派出全部"),
+    });
+  }
+  if (
+    actions.length === 0 &&
+    claimableItems.length === 0 &&
+    departableItems.length === 0 &&
+    eligibleItems.length > 0
+  ) {
+    actions.push(
+      travelingItems.length > 0
+        ? {
+            id: "catTravel",
+            icon: "refresh",
+            style: "default" as const,
+            label: t("Refresh travel", "刷新旅行进度"),
+          }
+        : {
+            id: "catTravel",
+            icon: "sparkles",
+            style: "default" as const,
+            disabled: true,
+            label: t("Done for today", "今日旅行已完成"),
+          },
+    );
+  }
+
+  return {
+    id: "catTravel",
+    title: t("Cat travel", "猫猫旅行"),
+    ...(subtitleEn.length > 0
+      ? { subtitle: t(subtitleEn.join(" · "), subtitleZh.join(" · ")) }
+      : {}),
+    badge,
+    rows,
+    actions,
+  };
+}
+
+async function promptTravelLocation(
+  host: ExtendedHost,
+  locations: TravelLocation[],
+  opts?: { slotLabel?: string | null; buddyName?: string | null },
+): Promise<{ cancelled: boolean; locationId: number | null }> {
+  if (locations.length === 0) {
+    return { cancelled: false, locationId: null };
+  }
+  const best = pickBestTravelLocation(locations);
+  const sorted = [...locations].sort((a, b) => a.sort - b.sort || a.id - b.id);
+  const targetTitleEn = opts?.buddyName
+    ? `Send ${opts.buddyName} on a trip`
+    : opts?.slotLabel
+      ? `Send cat to travel (${opts.slotLabel})`
+      : "Choose cat travel destination";
+  const targetTitleZh = opts?.buddyName
+    ? `派「${opts.buddyName}」去旅行`
+    : opts?.slotLabel
+      ? `派猫猫旅行（${opts.slotLabel}）`
+      : "选择猫猫旅行地点";
+
+  if (typeof host.promptForm === "function") {
+    const options: Array<{ value: string; label: { en: string; zh: string } }> = [
+      {
+        value: "auto",
+        label: best
+          ? t(
+              `Auto highest reward (${best.name})`,
+              `自动选择最高奖励（当前：${best.name}）`,
+            )
+          : t("Auto highest reward", "自动选择最高奖励"),
+      },
+      ...sorted.map((loc) => ({
+        value: String(loc.id),
+        label: t(
+          formatLocationOptionLabel(loc, false),
+          formatLocationOptionLabel(loc, true),
+        ),
+      })),
+    ];
+    const values = await host.promptForm({
+      title: t(targetTitleEn, targetTitleZh),
+      message: t(
+        "Trip lasts 1-4 hours (randomly locked by server). Rewards are auto-claimed on arrival when auto-claim is enabled.",
+        "旅行时长 1~4 小时、奖励 5~10 积分（派出时由服务端随机锁定）；开启到点自动领奖后将在到达时自动领取。",
+      ),
+      confirmLabel: t("Send", "确定派出"),
+      cancelLabel: t("Cancel", "取消"),
+      fields: [
+        {
+          key: "locationId",
+          type: "enum",
+          label: t("Destination", "旅行地点"),
+          options,
+          defaultValue: "auto",
+          required: true,
+        },
+      ],
+    });
+    if (!values) return { cancelled: true, locationId: null };
+    const picked = typeof values.locationId === "string" ? values.locationId.trim() : "auto";
+    if (!picked || picked === "auto") {
+      return { cancelled: false, locationId: null };
+    }
+    const parsedId = Number(picked);
+    return {
+      cancelled: false,
+      locationId: Number.isSafeInteger(parsedId) && parsedId > 0 ? parsedId : null,
+    };
+  }
+
+  if (typeof host.promptInput === "function") {
+    const linesEn = [
+      `0 = Auto highest reward${best ? ` (${best.name})` : ""}`,
+      ...sorted.map((loc, idx) => `${idx + 1} = ${formatLocationOptionLabel(loc, false)}`),
+    ];
+    const linesZh = [
+      `0 = 自动选择最高奖励${best ? `（${best.name}）` : ""}`,
+      ...sorted.map((loc, idx) => `${idx + 1} = ${formatLocationOptionLabel(loc, true)}`),
+    ];
+    const raw = await host.promptInput({
+      title: t(targetTitleEn, targetTitleZh),
+      message: t(
+        `Enter destination number:\n${linesEn.join("\n")}`,
+        `请输入地点编号：\n${linesZh.join("\n")}`,
+      ),
+      placeholder: t("0 (auto)", "0（自动选最高奖励）"),
+      confirmLabel: t("Send", "确定派出"),
+      cancelLabel: t("Cancel", "取消"),
+      secret: false,
+    });
+    if (raw === null || raw === undefined) {
+      return { cancelled: true, locationId: null };
+    }
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === "0") {
+      return { cancelled: false, locationId: null };
+    }
+    const idx = Number(trimmed);
+    if (Number.isInteger(idx) && idx >= 1 && idx <= sorted.length) {
+      return { cancelled: false, locationId: sorted[idx - 1].id };
+    }
+    const byId = sorted.find((l) => String(l.id) === trimmed || l.code === trimmed);
+    return { cancelled: false, locationId: byId?.id ?? null };
+  }
+
+  return { cancelled: false, locationId: null };
+}
+
+async function refreshSlotQuotaAfterClaim(
+  host: ExtendedHost,
+  store: ReturnType<typeof accountStoreFor>,
+  slot: AccountSlot,
+  signal?: AbortSignal,
+): Promise<void> {
+  const q = await fetchQuotaForAuthFile(
+    store.slotAuthFile(slot.id),
+    slot.environment,
+    signal,
+  ).catch(() => null);
+  if (q?.ok && q.summary) {
+    store.updateSlotQuota(slot.id, {
+      quotaGroups: q.summary.groups,
+      remainingCredits: q.summary.remaining,
+      signedOut: false,
+      error: null,
+    });
+    if (store.activeAccountId === slot.id) {
+      publishActiveQuota(host, store, slot.id);
+    }
+  }
+}
+
+export async function runCatTravelFlow(
+  host: ExtendedHost,
+  signal: AbortSignal,
+  opts?: {
+    accountId?: string | null;
+    mode?: "smart" | "depart" | "claim";
+    locationId?: number | null;
+    skipPicker?: boolean;
+  },
+) {
+  const store = accountStoreFor(host);
+  const mode = opts?.mode ?? "smart";
+  const accountId = opts?.accountId?.trim() || null;
+  const targetSlots = accountId
+    ? [store.find(accountId)].filter((a): a is AccountSlot => a !== undefined)
+    : store.accounts.filter((a) => a.kind === "oauth" && a.enabled);
+
+  if (targetSlots.length === 0) {
+    return {
+      ok: false,
+      message: accountId
+        ? t("Account not found.", "未找到对应账号。")
+        : t(
+            "Sign in with browser OAuth first.",
+            "请先通过浏览器 OAuth 登录账号。",
+          ),
+    };
+  }
+
+  // Single-account flow
+  if (targetSlots.length === 1) {
+    const target = targetSlots[0];
+    if (target.kind !== "oauth") {
+      return {
+        ok: false,
+        message: t(
+          "Cat travel is only supported for OAuth accounts.",
+          "猫猫旅行仅支持 OAuth 账号。",
+        ),
+      };
+    }
+
+    const snap = await fetchTravelSnapshot(
+      store.slotAuthFile(target.id),
+      target.environment,
+      signal,
+    );
+    if (!snap.ok || !snap.status) {
+      if (snap.signedOut) {
+        store.updateSlotQuota(target.id, {
+          signedOut: true,
+          error: snap.error,
+        });
+      }
+      return {
+        ok: false,
+        message:
+          snap.error ||
+          t(
+            `Could not query cat travel for ${target.label}.`,
+            `无法获取 ${target.label} 的猫猫旅行状态。`,
+          ),
+        refreshStatus: true,
+      };
+    }
+    syncTravelStatusToSlot(store, target.id, snap.status);
+    const st = snap.status;
+
+    if (!st.available) {
+      host.reportAccountsUpdated?.(store.toSnapshot());
+      return {
+        ok: true,
+        message: t(
+          `${target.label}: cat travel activity is not available for this edition.`,
+          `${target.label}：当前版本暂无猫猫旅行活动。`,
+        ),
+        refreshStatus: true,
+        accounts: store.toSnapshot(),
+      };
+    }
+    if (!st.hasBuddy) {
+      host.reportAccountsUpdated?.(store.toSnapshot());
+      return {
+        ok: false,
+        message: t(
+          `${target.label}: no Buddy adopted yet. Open WorkBuddy Growth Center to unlock a Buddy first.`,
+          `${target.label}：尚未领养 Buddy，请先前往 WorkBuddy 成长中心开启盲盒领养猫猫。`,
+        ),
+        refreshStatus: true,
+        accounts: store.toSnapshot(),
+      };
+    }
+
+    const effective = effectiveTravelState(st.state, st.arriveAt, st.serverNow);
+
+    // Handle claim (either explicit claim mode, or smart/depart when already arrived)
+    if (mode === "claim" || (effective === "arrived" && mode === "smart")) {
+      const claimRes = await claimCatTravel(
+        store.slotAuthFile(target.id),
+        target.environment,
+        signal,
+      );
+      if (!claimRes.ok) {
+        if (claimRes.signedOut) {
+          store.updateSlotQuota(target.id, {
+            signedOut: true,
+            error: claimRes.error,
+          });
+        }
+        return {
+          ok: false,
+          message:
+            claimRes.error ||
+            t(
+              `${target.label}: failed to claim travel reward.`,
+              `${target.label}：领取猫猫旅行奖励失败。`,
+            ),
+          refreshStatus: true,
+        };
+      }
+      if (claimRes.status) {
+        syncTravelStatusToSlot(store, target.id, claimRes.status);
+      }
+      if (claimRes.outcome === "claimed") {
+        await refreshSlotQuotaAfterClaim(host, store, target, signal);
+        const snapshot = store.toSnapshot();
+        host.reportAccountsUpdated?.(snapshot);
+        ensureTravelScheduler(host);
+        return {
+          ok: true,
+          message: t(
+            `${target.label}: claimed travel reward ${formatTravelReward(claimRes.rewardType, claimRes.rewardAmount, false)}.`,
+            `${target.label}：猫猫旅行领奖成功 ${formatTravelReward(claimRes.rewardType, claimRes.rewardAmount, true)}。`,
+          ),
+          refreshStatus: true,
+          refreshQuota: store.activeAccountId === target.id,
+          accounts: snapshot,
+        };
+      }
+      if (claimRes.outcome === "not-arrived") {
+        ensureTravelScheduler(host);
+        const eta = formatClockTime(claimRes.status?.arriveAt ?? st.arriveAt);
+        const left = Math.max(
+          0,
+          (claimRes.status?.arriveAt ?? st.arriveAt) -
+            (claimRes.status?.serverNow ?? st.serverNow),
+        );
+        return {
+          ok: true,
+          message: t(
+            `${target.label}: Buddy is still traveling (ETA ${eta}, ${formatRemainingDuration(left, false)} left).`,
+            `${target.label}：猫猫仍在旅行中（预计 ${eta} 到达，剩余 ${formatRemainingDuration(left, true)}）。`,
+          ),
+          refreshStatus: true,
+          accounts: store.toSnapshot(),
+        };
+      }
+      return {
+        ok: true,
+        message: t(
+          `${target.label}: no unclaimed cat travel reward.`,
+          `${target.label}：当前没有可领取的旅行奖励。`,
+        ),
+        refreshStatus: true,
+        accounts: store.toSnapshot(),
+      };
+    }
+
+    // If mode === "depart" but previous trip arrived and is unclaimed, claim it first then check if today can still depart
+    if (effective === "arrived" && mode === "depart") {
+      const claimRes = await claimCatTravel(
+        store.slotAuthFile(target.id),
+        target.environment,
+        signal,
+      );
+      if (claimRes.ok && claimRes.status) {
+        syncTravelStatusToSlot(store, target.id, claimRes.status);
+        if (claimRes.outcome === "claimed") {
+          await refreshSlotQuotaAfterClaim(host, store, target, signal);
+        }
+      }
+    }
+
+    if (effective === "traveling") {
+      ensureTravelScheduler(host);
+      const eta = formatClockTime(st.arriveAt);
+      const left = Math.max(0, st.arriveAt - st.serverNow);
+      const rewardEn =
+        st.rewardAmount > 0
+          ? `, locked ${formatTravelReward(st.rewardType, st.rewardAmount, false)}`
+          : "";
+      const rewardZh =
+        st.rewardAmount > 0
+          ? `，锁定 ${formatTravelReward(st.rewardType, st.rewardAmount, true)}`
+          : "";
+      return {
+        ok: true,
+        message: t(
+          `${target.label}: already traveling to ${st.locationName ?? "destination"} (ETA ${eta}, ${formatRemainingDuration(left, false)} left${rewardEn}).`,
+          `${target.label}：猫猫正在「${st.locationName ?? "旅行地"}」旅行中（预计 ${eta} 到达，剩余 ${formatRemainingDuration(left, true)}${rewardZh}）。`,
+        ),
+        refreshStatus: true,
+        accounts: store.toSnapshot(),
+      };
+    }
+
+    if (st.dailyLimitReached) {
+      host.reportAccountsUpdated?.(store.toSnapshot());
+      return {
+        ok: true,
+        message: t(
+          `${target.label}: cat travel already completed today.`,
+          `${target.label}：今日猫猫旅行次数已用完。`,
+        ),
+        refreshStatus: true,
+        accounts: store.toSnapshot(),
+      };
+    }
+
+    // Depart flow (with interactive location picker unless locationId or skipPicker given)
+    let chosenLocationId =
+      typeof opts?.locationId === "number" && opts.locationId > 0
+        ? opts.locationId
+        : null;
+    if (chosenLocationId === null && !opts?.skipPicker && st.locations.length > 0) {
+      const picked = await promptTravelLocation(host, st.locations, {
+        slotLabel: target.label,
+        buddyName: st.buddyName,
+      });
+      if (picked.cancelled) {
+        return { ok: false, message: t("Cancelled.", "已取消。") };
+      }
+      chosenLocationId = picked.locationId;
+    }
+
+    const dep = await departCatTravel(
+      store.slotAuthFile(target.id),
+      target.environment,
+      { locationId: chosenLocationId, signal },
+    );
+    if (!dep.ok) {
+      if (dep.signedOut) {
+        store.updateSlotQuota(target.id, {
+          signedOut: true,
+          error: dep.error,
+        });
+      }
+      return {
+        ok: false,
+        message:
+          dep.error ||
+          t(
+            `${target.label}: failed to send cat on travel.`,
+            `${target.label}：派出猫猫旅行失败。`,
+          ),
+        refreshStatus: true,
+      };
+    }
+    if (dep.status) {
+      syncTravelStatusToSlot(store, target.id, dep.status);
+    }
+    const snapshot = store.toSnapshot();
+    host.reportAccountsUpdated?.(snapshot);
+    ensureTravelScheduler(host);
+
+    if (dep.outcome === "departed" && dep.status) {
+      const locName = dep.location?.name ?? dep.status.locationName ?? "destination";
+      const eta = formatClockTime(dep.status.arriveAt);
+      const durPart =
+        dep.status.durationHours > 0 ? `${dep.status.durationHours}h` : "1~4h";
+      const rewardEn =
+        dep.status.rewardAmount > 0
+          ? `, locked ${formatTravelReward(dep.status.rewardType, dep.status.rewardAmount, false)}`
+          : "";
+      const rewardZh =
+        dep.status.rewardAmount > 0
+          ? `，锁定 ${formatTravelReward(dep.status.rewardType, dep.status.rewardAmount, true)}`
+          : "";
+      const autoHintEn = isAutoClaimTravelEnabled(host)
+        ? " (auto-claim armed)"
+        : "";
+      const autoHintZh = isAutoClaimTravelEnabled(host)
+        ? "，已安排到点自动领奖"
+        : "";
+      return {
+        ok: true,
+        message: t(
+          `${target.label}: sent to ${locName} (${durPart}, ETA ${eta}${rewardEn})${autoHintEn}.`,
+          `${target.label}：已派出前往「${locName}」（${durPart}，预计 ${eta} 到达${rewardZh}${autoHintZh}）。`,
+        ),
+        refreshStatus: true,
+        accounts: snapshot,
+      };
+    }
+    if (dep.outcome === "daily-limit") {
+      return {
+        ok: true,
+        message: t(
+          `${target.label}: daily cat travel limit already reached.`,
+          `${target.label}：今日猫猫旅行次数已用完。`,
+        ),
+        refreshStatus: true,
+        accounts: snapshot,
+      };
+    }
+    return {
+      ok: true,
+      message: dep.message
+        ? { en: `${target.label}: ${dep.message}`, zh: `${target.label}：${dep.message}` }
+        : t(`${target.label}: travel status updated.`, `${target.label}：已更新旅行状态。`),
+      refreshStatus: true,
+      accounts: snapshot,
+    };
+  }
+
+  // Batch multi-account flow
+  const snapshots = await Promise.all(
+    targetSlots.map(async (slot) => ({
+      slot,
+      snap: await fetchTravelSnapshot(
+        store.slotAuthFile(slot.id),
+        slot.environment,
+        signal,
+      ),
+    })),
+  );
+
+  for (const { slot, snap } of snapshots) {
+    if (snap.ok && snap.status) {
+      syncTravelStatusToSlot(store, slot.id, snap.status);
+    }
+  }
+
+  const departableEntries = snapshots.filter(({ snap }) => {
+    if (!snap.ok || !snap.status || !snap.status.available || !snap.status.hasBuddy) {
+      return false;
+    }
+    const eff = effectiveTravelState(
+      snap.status.state,
+      snap.status.arriveAt,
+      snap.status.serverNow,
+    );
+    return eff === "idle" && !snap.status.dailyLimitReached;
+  });
+
+  let batchLocationId =
+    typeof opts?.locationId === "number" && opts.locationId > 0
+      ? opts.locationId
+      : null;
+  if (
+    (mode === "depart" || mode === "smart") &&
+    departableEntries.length > 0 &&
+    batchLocationId === null &&
+    !opts?.skipPicker
+  ) {
+    const sampleLocs = departableEntries[0]?.snap.status?.locations ?? [];
+    if (sampleLocs.length > 0) {
+      const picked = await promptTravelLocation(host, sampleLocs);
+      if (picked.cancelled) {
+        return { ok: false, message: t("Cancelled.", "已取消。") };
+      }
+      batchLocationId = picked.locationId;
+    }
+  }
+
+  let claimedCount = 0;
+  let claimedCredits = 0;
+  let departedCount = 0;
+  let travelingCount = 0;
+  let doneCount = 0;
+  let skippedCount = 0;
+  let failedCount = 0;
+
+  for (const { slot, snap } of snapshots) {
+    if (signal.aborted) break;
+    if (!snap.ok || !snap.status) {
+      failedCount++;
+      continue;
+    }
+    const st = snap.status;
+    if (!st.available || !st.hasBuddy) {
+      skippedCount++;
+      continue;
+    }
+    const eff = effectiveTravelState(st.state, st.arriveAt, st.serverNow);
+
+    if (eff === "arrived" && (mode === "claim" || mode === "smart" || mode === "depart")) {
+      const c = await claimCatTravel(
+        store.slotAuthFile(slot.id),
+        slot.environment,
+        signal,
+      );
+      if (c.ok && c.status) {
+        syncTravelStatusToSlot(store, slot.id, c.status);
+      }
+      if (c.ok && c.outcome === "claimed") {
+        claimedCount++;
+        if (c.rewardType === "credit") claimedCredits += c.rewardAmount;
+        await refreshSlotQuotaAfterClaim(host, store, slot, signal);
+      } else if (!c.ok) {
+        failedCount++;
+      }
+      continue;
+    }
+
+    if (eff === "traveling") {
+      travelingCount++;
+      continue;
+    }
+
+    if (st.dailyLimitReached) {
+      doneCount++;
+      continue;
+    }
+
+    if (mode === "depart" || mode === "smart") {
+      const dep = await departCatTravel(
+        store.slotAuthFile(slot.id),
+        slot.environment,
+        { locationId: batchLocationId, signal },
+      );
+      if (dep.ok && dep.status) {
+        syncTravelStatusToSlot(store, slot.id, dep.status);
+      }
+      if (dep.ok && dep.outcome === "departed") {
+        departedCount++;
+      } else if (dep.ok && dep.outcome === "already-traveling") {
+        travelingCount++;
+      } else if (dep.ok && dep.outcome === "daily-limit") {
+        doneCount++;
+      } else if (!dep.ok) {
+        failedCount++;
+      }
+    }
+  }
+
+  publishActiveQuota(host, store);
+  const snapshot = store.toSnapshot();
+  host.reportAccountsUpdated?.(snapshot);
+  ensureTravelScheduler(host);
+
+  const enSummary: string[] = [];
+  const zhSummary: string[] = [];
+  if (claimedCount > 0) {
+    enSummary.push(
+      `${claimedCount} claimed${claimedCredits > 0 ? ` (+${formatCreditsLabel(claimedCredits)} Credits)` : ""}`,
+    );
+    zhSummary.push(
+      `领奖 ${claimedCount} 个${claimedCredits > 0 ? `（+${formatCreditsLabel(claimedCredits)} Credits）` : ""}`,
+    );
+  }
+  if (departedCount > 0) {
+    enSummary.push(`${departedCount} departed`);
+    zhSummary.push(`派出 ${departedCount} 个`);
+  }
+  if (travelingCount > 0) {
+    enSummary.push(`${travelingCount} traveling`);
+    zhSummary.push(`旅行中 ${travelingCount} 个`);
+  }
+  if (doneCount > 0) {
+    enSummary.push(`${doneCount} already done`);
+    zhSummary.push(`今日已完成 ${doneCount} 个`);
+  }
+  if (skippedCount > 0) {
+    enSummary.push(`${skippedCount} without Buddy/event`);
+    zhSummary.push(`跳过 ${skippedCount} 个（未领养或无活动）`);
+  }
+  if (failedCount > 0) {
+    enSummary.push(`${failedCount} failed`);
+    zhSummary.push(`失败 ${failedCount} 个`);
+  }
+
+  return {
+    ok: failedCount === 0 || claimedCount > 0 || departedCount > 0 || travelingCount > 0 || doneCount > 0,
+    message:
+      enSummary.length > 0
+        ? t(
+            `Cat travel: ${enSummary.join(", ")}.`,
+            `猫猫旅行：${zhSummary.join("，")}。`,
+          )
+        : t("Cat travel status synced.", "已同步猫猫旅行状态。"),
+    refreshStatus: true,
+    refreshQuota: claimedCount > 0,
+    accounts: snapshot,
+  };
+}
+
+interface TravelSchedulerInstance {
+  root: string;
+  host: ExtendedHost;
+  timer: ReturnType<typeof setTimeout> | null;
+  running: boolean;
+  startupSwept: boolean;
+  retryAtBySlot: Map<string, number>;
+}
+
+const travelSchedulers = new Map<string, TravelSchedulerInstance>();
+const configWatchedHosts = new WeakSet<object>();
+
+const CLAIM_BUFFER_MS = 15_000;
+const MIN_TICK_MS = 2_000;
+const MAX_TICK_MS = 5 * 60_000;
+const TRANSIENT_RETRY_MS = 5 * 60_000;
+const DEPART_RETRY_MS = 15 * 60_000;
+const CLAIM_GIVE_UP_SEC = 12 * 3600;
+
+function computeNextTravelWakeMs(
+  inst: TravelSchedulerInstance,
+  store: ReturnType<typeof accountStoreFor>,
+  nowMs: number,
+): number | null {
+  const autoClaim = isAutoClaimTravelEnabled(inst.host);
+  const autoDepart = isAutoDepartTravelEnabled(inst.host);
+  if (!autoClaim && !autoDepart) return null;
+
+  const oauthSlots = store.accounts.filter(
+    (a) => a.kind === "oauth" && a.enabled && a.status !== "signedOut",
+  );
+  if (oauthSlots.length === 0) return null;
+
+  const today = localDateStamp(new Date(nowMs));
+  let earliestMs: number | null = null;
+  const consider = (tsMs: number) => {
+    if (earliestMs === null || tsMs < earliestMs) {
+      earliestMs = tsMs;
+    }
+  };
+
+  for (const slot of oauthSlots) {
+    const retryAt = inst.retryAtBySlot.get(slot.id) ?? 0;
+
+    if (autoClaim) {
+      if (slot.travelState === null && !inst.startupSwept) {
+        consider(Math.max(retryAt, nowMs + MIN_TICK_MS));
+      } else if (slot.travelState === "arrived") {
+        consider(Math.max(retryAt, nowMs + MIN_TICK_MS));
+      } else if (
+        slot.travelState === "traveling" &&
+        typeof slot.travelArriveAt === "number" &&
+        slot.travelArriveAt > 0
+      ) {
+        const target = slot.travelArriveAt * 1000 + CLAIM_BUFFER_MS;
+        consider(Math.max(retryAt, target));
+      }
+    }
+
+    if (autoDepart) {
+      if (slot.travelAvailable === false || slot.travelHasBuddy === false) {
+        continue;
+      }
+      const needsToday =
+        slot.travelDate !== today ||
+        (slot.travelState === "idle" && slot.travelDailyLimitReached !== true);
+      if (needsToday && slot.travelState !== "traveling") {
+        consider(Math.max(retryAt, nowMs + MIN_TICK_MS));
+      } else {
+        // Wake up shortly after local midnight for next day's auto-depart
+        const nextMidnight = new Date(nowMs);
+        nextMidnight.setHours(24, 1, 0, 0);
+        consider(nextMidnight.getTime());
+      }
+    }
+  }
+
+  if (earliestMs === null) return null;
+  const delay = Math.max(MIN_TICK_MS, earliestMs - nowMs);
+  return Math.min(delay, MAX_TICK_MS);
+}
+
+function scheduleTravelTick(inst: TravelSchedulerInstance, immediate = false): void {
+  if (inst.timer) {
+    clearTimeout(inst.timer);
+    inst.timer = null;
+  }
+  const store = accountStoreFor(inst.host);
+  const delay = immediate
+    ? MIN_TICK_MS
+    : computeNextTravelWakeMs(inst, store, Date.now());
+  if (delay === null) return;
+
+  inst.timer = setTimeout(() => {
+    inst.timer = null;
+    void runTravelSchedulerTick(inst);
+  }, delay);
+  if (typeof inst.timer === "object" && "unref" in inst.timer) {
+    (inst.timer as NodeJS.Timeout).unref();
+  }
+}
+
+async function runTravelSchedulerTick(inst: TravelSchedulerInstance): Promise<void> {
+  if (inst.running) return;
+  inst.running = true;
+  try {
+    const host = inst.host;
+    const autoClaim = isAutoClaimTravelEnabled(host);
+    const autoDepart = isAutoDepartTravelEnabled(host);
+    if (!autoClaim && !autoDepart) return;
+
+    const store = accountStoreFor(host);
+    const oauthSlots = store.accounts.filter(
+      (a) => a.kind === "oauth" && a.enabled && a.status !== "signedOut",
+    );
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const today = localDateStamp(new Date(nowMs));
+    let anyChanged = false;
+    let anyQuotaChanged = false;
+
+    for (const slot of oauthSlots) {
+      const retryAt = inst.retryAtBySlot.get(slot.id) ?? 0;
+      if (retryAt > nowMs) continue;
+
+      const authFile = store.slotAuthFile(slot.id);
+      const eff = effectiveTravelState(slot.travelState, slot.travelArriveAt, nowSec);
+
+      // 1) Initial startup discovery if slot has never synced travel state yet
+      if (slot.travelState === null && !inst.startupSwept) {
+        const snap = await fetchTravelSnapshot(authFile, slot.environment).catch(
+          () => null,
+        );
+        if (snap?.ok && snap.status) {
+          syncTravelStatusToSlot(store, slot.id, snap.status);
+          anyChanged = true;
+        } else if (snap?.signedOut) {
+          store.updateSlotQuota(slot.id, { signedOut: true, error: snap.error });
+          anyChanged = true;
+          continue;
+        } else {
+          inst.retryAtBySlot.set(slot.id, nowMs + TRANSIENT_RETRY_MS);
+          continue;
+        }
+      }
+
+      // Re-read updated slot fields after potential startup sync
+      const freshSlot = store.find(slot.id);
+      if (!freshSlot || freshSlot.status === "signedOut") continue;
+      const freshEff = effectiveTravelState(
+        freshSlot.travelState,
+        freshSlot.travelArriveAt,
+        Math.floor(Date.now() / 1000),
+      );
+
+      // 2) Auto-claim arrived travel rewards
+      if (autoClaim && freshEff === "arrived") {
+        const arriveAt = freshSlot.travelArriveAt ?? 0;
+        if (arriveAt > 0 && nowSec > arriveAt + CLAIM_GIVE_UP_SEC) {
+          // Exceeded 12h retry window; refresh once to re-sync state
+          const snap = await fetchTravelSnapshot(authFile, freshSlot.environment).catch(
+            () => null,
+          );
+          if (snap?.ok && snap.status) {
+            syncTravelStatusToSlot(store, freshSlot.id, snap.status);
+            anyChanged = true;
+          }
+          continue;
+        }
+
+        const res = await claimCatTravel(authFile, freshSlot.environment).catch(
+          () => null,
+        );
+        if (!res) {
+          inst.retryAtBySlot.set(freshSlot.id, Date.now() + TRANSIENT_RETRY_MS);
+          continue;
+        }
+        if (res.signedOut) {
+          store.updateSlotQuota(freshSlot.id, { signedOut: true, error: res.error });
+          anyChanged = true;
+          continue;
+        }
+        if (res.status) {
+          syncTravelStatusToSlot(store, freshSlot.id, res.status);
+          anyChanged = true;
+        }
+        if (res.outcome === "claimed") {
+          inst.retryAtBySlot.delete(freshSlot.id);
+          await refreshSlotQuotaAfterClaim(host, store, freshSlot);
+          anyQuotaChanged = true;
+          host.log?.(
+            "info",
+            `Auto-claimed cat travel reward for ${freshSlot.label}: ${formatTravelReward(res.rewardType, res.rewardAmount, false)}`,
+          );
+        } else if (res.outcome === "not-arrived") {
+          const nextTarget =
+            res.status && res.status.arriveAt > 0
+              ? Math.max(Date.now() + 60_000, res.status.arriveAt * 1000 + CLAIM_BUFFER_MS)
+              : Date.now() + TRANSIENT_RETRY_MS;
+          inst.retryAtBySlot.set(freshSlot.id, nextTarget);
+        } else if (res.outcome === "nothing-to-claim") {
+          inst.retryAtBySlot.delete(freshSlot.id);
+        } else if (!res.ok) {
+          inst.retryAtBySlot.set(freshSlot.id, Date.now() + TRANSIENT_RETRY_MS);
+          host.log?.(
+            "warn",
+            `Auto-claim cat travel retry scheduled for ${freshSlot.label}: ${res.error ?? "unknown error"}`,
+          );
+        }
+      }
+
+      // 3) Daily auto-depart when enabled
+      const postClaimSlot = store.find(slot.id);
+      if (
+        autoDepart &&
+        postClaimSlot &&
+        postClaimSlot.status !== "signedOut" &&
+        postClaimSlot.travelAvailable !== false &&
+        postClaimSlot.travelHasBuddy !== false
+      ) {
+        const postEff = effectiveTravelState(
+          postClaimSlot.travelState,
+          postClaimSlot.travelArriveAt,
+          Math.floor(Date.now() / 1000),
+        );
+        const needsTodayDepart =
+          postClaimSlot.travelDate !== today ||
+          (postEff === "idle" && postClaimSlot.travelDailyLimitReached !== true);
+
+        if (needsTodayDepart && postEff !== "traveling" && postEff !== "arrived") {
+          const dep = await departCatTravel(
+            authFile,
+            postClaimSlot.environment,
+          ).catch(() => null);
+          if (!dep) {
+            inst.retryAtBySlot.set(postClaimSlot.id, Date.now() + DEPART_RETRY_MS);
+            continue;
+          }
+          if (dep.signedOut) {
+            store.updateSlotQuota(postClaimSlot.id, {
+              signedOut: true,
+              error: dep.error,
+            });
+            anyChanged = true;
+            continue;
+          }
+          if (dep.status) {
+            syncTravelStatusToSlot(store, postClaimSlot.id, dep.status);
+            anyChanged = true;
+          }
+          if (dep.outcome === "departed" && dep.status) {
+            inst.retryAtBySlot.delete(postClaimSlot.id);
+            host.log?.(
+              "info",
+              `Auto-departed cat travel for ${postClaimSlot.label}: ${dep.location?.name ?? dep.status.locationName ?? "unknown"} (ETA ${formatClockTime(dep.status.arriveAt)})`,
+            );
+          } else if (
+            dep.outcome === "daily-limit" ||
+            dep.outcome === "no-buddy" ||
+            dep.outcome === "unavailable" ||
+            dep.outcome === "already-traveling"
+          ) {
+            inst.retryAtBySlot.delete(postClaimSlot.id);
+          } else if (dep.outcome === "arrived-pending-claim" && autoClaim) {
+            inst.retryAtBySlot.set(postClaimSlot.id, Date.now() + MIN_TICK_MS);
+          } else if (!dep.ok) {
+            inst.retryAtBySlot.set(postClaimSlot.id, Date.now() + DEPART_RETRY_MS);
+            host.log?.(
+              "warn",
+              `Auto-depart cat travel retry scheduled for ${postClaimSlot.label}: ${dep.error ?? "unknown error"}`,
+            );
+          }
+        }
+      }
+    }
+
+    inst.startupSwept = true;
+
+    if (anyQuotaChanged) {
+      publishActiveQuota(host, store);
+    }
+    if (anyChanged || anyQuotaChanged) {
+      host.reportAccountsUpdated?.(store.toSnapshot());
+    }
+  } finally {
+    inst.running = false;
+    scheduleTravelTick(inst, false);
+  }
+}
+
+export function ensureTravelScheduler(
+  host: ExtendedHost,
+  opts?: { triggerNow?: boolean },
+): void {
+  const store = accountStoreFor(host);
+  let inst = travelSchedulers.get(store.root);
+  if (!inst) {
+    inst = {
+      root: store.root,
+      host,
+      timer: null,
+      running: false,
+      startupSwept: false,
+      retryAtBySlot: new Map(),
+    };
+    travelSchedulers.set(store.root, inst);
+  } else {
+    inst.host = host;
+  }
+
+  if (typeof host.onConfigUpdated === "function" && !configWatchedHosts.has(host)) {
+    configWatchedHosts.add(host);
+    host.onConfigUpdated(() => {
+      const current = travelSchedulers.get(store.root);
+      if (!current) return;
+      current.retryAtBySlot.clear();
+      scheduleTravelTick(current, true);
+    });
+  }
+
+  scheduleTravelTick(inst, opts?.triggerNow === true);
+}
+
 export async function runAddApiKeyFlow(
   host: ExtendedHost,
   preset?: { label?: string | null; environment?: CodeBuddyEnvironment },
@@ -2179,13 +3471,37 @@ export async function buildStatusPanel(host: ExtendedHost) {
       error: ci.error,
     };
   });
+  const travelItemPromises = oauthSlots.map(async (slot): Promise<TravelCardItem> => {
+    const tr = await fetchTravelSnapshot(
+      store.slotAuthFile(slot.id),
+      slot.environment,
+    );
+    if (tr.ok && tr.status) {
+      syncTravelStatusToSlot(store, slot.id, tr.status);
+    }
+    return {
+      slotId: slot.id,
+      slotLabel: slot.label,
+      isActive: slot.id === active.id,
+      editionLabel: formatEditionLabel(
+        slot.environment,
+        slot.domain,
+        host.locale || "zh",
+      ),
+      travel: tr.ok ? tr.status : null,
+      error: tr.error,
+    };
+  });
 
   if (active.kind === "oauth") {
-    const [q, checkinItems] = await Promise.all([
+    const [q, checkinItems, travelItems] = await Promise.all([
       fetchQuotaForAuthFile(store.slotAuthFile(active.id), active.environment),
       Promise.all(checkinItemPromises),
+      Promise.all(travelItemPromises),
     ]);
     const checkinCard = buildMergedCheckinCard(checkinItems);
+    const travelCard = buildMergedTravelCard(travelItems, host);
+    ensureTravelScheduler(host);
     let quotaSummary: QuotaSummary | null = null;
     let quotaError: string | null = null;
     if (q.ok && q.summary) {
@@ -2226,6 +3542,7 @@ export async function buildStatusPanel(host: ExtendedHost) {
         quotaCardObj,
         customModelsCard,
         ...(checkinCard ? [checkinCard] : []),
+        ...(travelCard ? [travelCard] : []),
       ],
       version: probe.version ?? version,
       account: active.label,
@@ -2256,8 +3573,13 @@ export async function buildStatusPanel(host: ExtendedHost) {
     store.hasAnyExtraQuotaPacks(),
   );
   host.reportQuotaUpdated?.(null);
-  const checkinItems = await Promise.all(checkinItemPromises);
+  const [checkinItems, travelItems] = await Promise.all([
+    Promise.all(checkinItemPromises),
+    Promise.all(travelItemPromises),
+  ]);
   const checkinCard = buildMergedCheckinCard(checkinItems);
+  const travelCard = buildMergedTravelCard(travelItems, host);
+  ensureTravelScheduler(host);
 
   const panel = {
     cards: [
@@ -2272,6 +3594,7 @@ export async function buildStatusPanel(host: ExtendedHost) {
       quotaCardObj,
       customModelsCard,
       ...(checkinCard ? [checkinCard] : []),
+      ...(travelCard ? [travelCard] : []),
     ],
     version: probe.version ?? version,
     account: active.label,
@@ -2615,7 +3938,7 @@ export function createAccountsHandler() {
         if (slot.kind !== "oauth") {
           continue;
         }
-        const [q, ci] = await Promise.all([
+        const [q, ci, tr] = await Promise.all([
           fetchQuotaForAuthFile(
             store.slotAuthFile(slot.id),
             slot.environment,
@@ -2626,12 +3949,20 @@ export function createAccountsHandler() {
             slot.environment,
             signal,
           ),
+          fetchTravelSnapshot(
+            store.slotAuthFile(slot.id),
+            slot.environment,
+            signal,
+          ),
         ]);
         if (ci.ok && ci.status) {
           store.updateSlotCheckin(slot.id, {
             active: ci.status.active,
             todayCheckedIn: ci.status.todayCheckedIn,
           });
+        }
+        if (tr.ok && tr.status) {
+          syncTravelStatusToSlot(store, slot.id, tr.status);
         }
         if (q.ok && q.summary) {
           store.updateSlotQuota(slot.id, {
@@ -2652,6 +3983,7 @@ export function createAccountsHandler() {
       const snapshot = store.toSnapshot();
       ctx.reportAccountsUpdated?.(snapshot);
       publishActiveQuota(ctx, store);
+      ensureTravelScheduler(ctx);
       if (signal?.aborted) {
         return {
           ok: false,

@@ -295,13 +295,15 @@ export function parseUserResourceResponse(
   return { total, used, remaining, parts, groups, apiHost };
 }
 
-function readSlotCredentials(authFilePath: string): {
+export interface SlotCredentials {
   accessToken: string;
   userId: string;
   enterpriseId: string | null;
   authDomain: string | null;
   jwtHost: string | null;
-} | null {
+}
+
+export function readSlotCredentials(authFilePath: string): SlotCredentials | null {
   try {
     if (!existsSync(authFilePath)) return null;
     const parsed = JSON.parse(
@@ -452,7 +454,7 @@ export interface CheckinPerformResult {
 
 const ALREADY_CHECKED_RE = /已签到|签到过|重复签到|already|repeat/i;
 
-function buildBillingHeaders(creds: {
+export function buildBillingHeaders(creds: {
   accessToken: string;
   userId: string;
   enterpriseId: string | null;

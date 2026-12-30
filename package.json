@@ -1,6 +1,6 @@
 {
   "name": "baocode-plugin-codebuddy-code",
-  "version": "0.9.7",
+  "version": "0.9.8",
   "description": "Connect Tencent CodeBuddy Code CLI to BaoCode over ACP with isolated browser OAuth, API key slots, shared models.json custom models, and Credits quota tracking",
   "type": "module",
   "license": "MIT",
@@ -145,6 +145,15 @@
         },
         "icon": "sparkles",
         "style": "default"
+      },
+      {
+        "id": "catTravel",
+        "label": {
+          "en": "Cat travel (send / claim)",
+          "zh": "猫猫旅行（派出 / 领奖）"
+        },
+        "icon": "sparkles",
+        "style": "default"
       }
     ],
     "platforms": [
@@ -253,6 +262,30 @@
           "zh": "仅在没有托管账号槽位时生效的默认 CODEBUDDY_AUTH_TOKEN。"
         },
         "secret": true
+      },
+      "autoClaimTravel": {
+        "type": "boolean",
+        "title": {
+          "en": "Auto-claim cat travel rewards",
+          "zh": "猫猫旅行到点自动领奖"
+        },
+        "description": {
+          "en": "Automatically claim Buddy travel Credits upon arrival while BaoCode is running (and catch up on startup).",
+          "zh": "BaoCode 运行期间在猫猫到达后自动领取旅行积分，并在下次启动时自动补领已到达的行程。"
+        },
+        "default": true
+      },
+      "autoDepartTravel": {
+        "type": "boolean",
+        "title": {
+          "en": "Auto-depart cat travel daily",
+          "zh": "每日自动派出猫猫旅行"
+        },
+        "description": {
+          "en": "Automatically send eligible OAuth accounts' Buddy on a daily trip (picks the highest-reward destination) while BaoCode is running.",
+          "zh": "开启后，BaoCode 运行期间每日自动为已启用且已领养 Buddy 的 OAuth 账号派出猫猫（自动选择奖励上限最高的地点）。"
+        },
+        "default": false
       }
     }
   }

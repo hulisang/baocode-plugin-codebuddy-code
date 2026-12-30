@@ -11,6 +11,7 @@
 - **全局共享的自定义模型管理（原生多字段表单）**：通过 BaoCode 原生 `promptForm` 单弹窗添加或编辑 OpenAI 兼容自定义模型（老版本客户端自动回退 `promptInput`），支持上下文窗口上限与多档位（如 `128K, 200K, 400K`）、最大输出 token、工具调用 / 图片输入 / 深度思考能力开关，以及 `reasoning.supportedEfforts` 六档推理等级开关（`minimal / low / medium / high / xhigh / max`）与 `reasoning.defaultEffort` 默认档位。写入本机 `~/.codebuddy/models.json`（不写 `availableModels`，保留全部官方模型）并自动同步至所有 OAuth 账号槽位。
 - **只读 Credits 额度追踪与明细折叠**：使用当前 `accessToken` 只读查询 `get-user-resource`（从不主动轮换 `refreshToken`），支持周期包与一次性积分包统计及模型倍率展示。账号卡片默认单行显示总 `Credits` 进度条，点击操作栏「展开 / 收起额度明细」可通过本地缓存秒切各积分包明细。
 - **紧凑版 Buddy 加油站每日签到**：所有 OAuth 账号合并在一张签到卡片中，每个有活动的账号仅占一行并带连签天数、累计 Credits、状态徽章与行内签到按钮；活动截止日期与暂无活动的账号折叠进副标题。支持单账号签到与一键全部签到，幂等且不轮换 `refreshToken`。
+- **WorkBuddy 成长空间猫猫旅行（派送与到点自动领奖）**：直接复用插件 OAuth 槽位令牌查询与操作猫猫旅行（不轮换 `refreshToken`）。支持弹窗手动选择旅行地点或自动选取奖励上限最高地点、多账号紧凑状态卡片、到点自动领取旅行奖励并实时刷新 Credits（默认开启，支持启动/唤醒自动补领），以及可选的每日自动派出开关。
 - **完整 ACP 能力**：实时模型列表、权限模式（`default / acceptEdits / plan / auto / dontAsk / bypassPermissions / fullAccess`）、推理强度（`thought_level`）、上下文窗口切换（`context_window`）、斜杠命令与已安装技能、图片输入、文件编辑监听、上下文用量与 MCP 转发。
 
 ## 快速开始
@@ -44,7 +45,7 @@ https://github.com/hulisang/baocode-plugin-codebuddy-code
 或直接按标签安装指定版本：
 
 ```text
-github:hulisang/baocode-plugin-codebuddy-code#v0.9.7
+github:hulisang/baocode-plugin-codebuddy-code#v0.9.8
 ```
 
 本地开发链接方式：
@@ -85,6 +86,7 @@ git clone https://github.com/hulisang/baocode-plugin-codebuddy-code.git
 | **刷新额度**（`refreshQuota`） | 只读刷新已启用 OAuth 槽位的 Credits 额度与签到状态 |
 | **展开 / 收起额度明细**（`toggleQuotaDetails`） | 通过本地缓存即时切换账号卡片中的单个积分包明细展开或单行折叠状态 |
 | **每日签到**（`dailyCheckin`） | 单账号行内签到或一键为全部已启用 OAuth 槽位执行 Buddy 加油站签到 |
+| **猫猫旅行**（`catTravel`） | 查看旅行进度、弹窗选点派出猫猫旅行，或在到点后领取旅行奖励积分 |
 
 ## 插件设置（Config）
 
@@ -95,11 +97,14 @@ git clone https://github.com/hulisang/baocode-plugin-codebuddy-code.git
 | `environment` | 默认区域 / 版本（`default` / `internal` / `ioa` / `cloudhosted` / `selfhosted`），用于无托管槽位兜底及登录弹窗默认预选 |
 | `apiKey` | 可选兜底 `CODEBUDDY_API_KEY`（仅无托管账号槽位时生效，系统密钥链存储） |
 | `authToken` | 可选兜底 `CODEBUDDY_AUTH_TOKEN`（仅无托管账号槽位时生效，系统密钥链存储） |
+| `autoClaimTravel` | 猫猫旅行到点自动领奖（默认开启）：BaoCode 运行期间到点自动领取积分并刷新额度，启动时自动补领已到达行程 |
+| `autoDepartTravel` | 每日自动派出猫猫旅行（默认关闭）：BaoCode 运行期间每日自动为已启用且已领养 Buddy 的 OAuth 账号派出（自动选最高奖励地点） |
 
 ## 已知限制
 
 - CodeBuddy Code 的 ACP 服务端目前未暴露 `session/list`，因此历史外部 CLI 会话不会出现在会话列表中；BaoCode 内的活跃会话支持通过 `session/load` 恢复。
-- API Key 槽位不具备用户计费令牌，不支持额度查询与每日签到。
+- API Key 槽位不具备用户计费令牌，不支持额度查询、每日签到与猫猫旅行。
+- 猫猫旅行的自动派出与到点自动领奖依赖 BaoCode 运行；若到点时 BaoCode 处于关闭状态，将在下次启动 BaoCode 时自动补领。
 
 ## 图标声明
 

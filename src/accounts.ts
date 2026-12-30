@@ -211,6 +211,16 @@ export interface AccountSlot {
   checkinActive: boolean | null;
   checkinDate: string | null;
   checkinTodayDone: boolean | null;
+  travelAvailable: boolean | null;
+  travelHasBuddy: boolean | null;
+  travelBuddyName: string | null;
+  travelState: "idle" | "traveling" | "arrived" | null;
+  travelLocationName: string | null;
+  travelArriveAt: number | null;
+  travelRewardType: "credit" | "energy" | null;
+  travelRewardAmount: number | null;
+  travelDate: string | null;
+  travelDailyLimitReached: boolean | null;
   enabled: boolean;
   error: string | null;
   status: "ready" | "limited" | "signedOut" | "error";
@@ -560,7 +570,7 @@ function formatOAuthPlan(
   return parts.length > 0 ? parts.join(" · ") : "OAuth";
 }
 
-function localDateStamp(now = new Date()): string {
+export function localDateStamp(now = new Date()): string {
   const y = now.getFullYear();
   const m = String(now.getMonth() + 1).padStart(2, "0");
   const d = String(now.getDate()).padStart(2, "0");
@@ -579,6 +589,28 @@ function formatCheckinBadgeSuffix(
     return zh ? "已签" : "Checked in";
   }
   return zh ? "待签" : "Check-in";
+}
+
+function formatTravelBadgeSuffix(
+  slot: AccountSlot,
+  locale?: string,
+): string | null {
+  if (slot.kind !== "oauth") return null;
+  if (slot.travelAvailable === false || slot.travelHasBuddy === false) {
+    return null;
+  }
+  const zh = isZhLocale(locale);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (
+    slot.travelState === "arrived" ||
+    (slot.travelState === "traveling" &&
+      typeof slot.travelArriveAt === "number" &&
+      slot.travelArriveAt > 0 &&
+      nowSec >= slot.travelArriveAt)
+  ) {
+    return zh ? "待领猫奖" : "Travel claim";
+  }
+  return null;
 }
 
 export function normalizeCustomProviderUrl(raw: string): string {
@@ -1132,18 +1164,30 @@ function formatSlotPlanDisplay(slot: AccountSlot, locale?: string): string | nul
   }
   const edition = formatEditionLabel(slot.environment, slot.domain, locale);
   const checkinSuffix = formatCheckinBadgeSuffix(slot, locale);
+  const travelSuffix = formatTravelBadgeSuffix(slot, locale);
   let base: string | null;
   if (edition) {
     const parts = (slot.plan ?? "").split(" · ").filter(Boolean);
     const suffix = parts
       .slice(1)
-      .filter((p) => !["已签", "待签", "Checked in", "Check-in"].includes(p));
+      .filter(
+        (p) =>
+          ![
+            "已签",
+            "待签",
+            "Checked in",
+            "Check-in",
+            "待领猫奖",
+            "Travel claim",
+          ].includes(p),
+      );
     base = suffix.length > 0 ? [edition, ...suffix].join(" · ") : edition;
   } else {
     base = slot.plan;
   }
-  if (checkinSuffix) {
-    return base ? `${base} · ${checkinSuffix}` : checkinSuffix;
+  const extras = [checkinSuffix, travelSuffix].filter(Boolean);
+  if (extras.length > 0) {
+    return base ? `${base} · ${extras.join(" · ")}` : extras.join(" · ");
   }
   return base;
 }
@@ -1402,6 +1446,54 @@ export class CodeBuddyAccountStore {
               typeof rec.checkinTodayDone === "boolean"
                 ? rec.checkinTodayDone
                 : null,
+            travelAvailable:
+              typeof rec.travelAvailable === "boolean"
+                ? rec.travelAvailable
+                : null,
+            travelHasBuddy:
+              typeof rec.travelHasBuddy === "boolean"
+                ? rec.travelHasBuddy
+                : null,
+            travelBuddyName:
+              typeof rec.travelBuddyName === "string" &&
+              rec.travelBuddyName.trim()
+                ? rec.travelBuddyName.trim()
+                : null,
+            travelState:
+              rec.travelState === "idle" ||
+              rec.travelState === "traveling" ||
+              rec.travelState === "arrived"
+                ? rec.travelState
+                : null,
+            travelLocationName:
+              typeof rec.travelLocationName === "string" &&
+              rec.travelLocationName.trim()
+                ? rec.travelLocationName.trim()
+                : null,
+            travelArriveAt:
+              typeof rec.travelArriveAt === "number" &&
+              Number.isFinite(rec.travelArriveAt) &&
+              rec.travelArriveAt > 0
+                ? rec.travelArriveAt
+                : null,
+            travelRewardType:
+              rec.travelRewardType === "credit" ||
+              rec.travelRewardType === "energy"
+                ? rec.travelRewardType
+                : null,
+            travelRewardAmount:
+              typeof rec.travelRewardAmount === "number" &&
+              Number.isFinite(rec.travelRewardAmount)
+                ? rec.travelRewardAmount
+                : null,
+            travelDate:
+              typeof rec.travelDate === "string" && rec.travelDate.trim()
+                ? rec.travelDate.trim()
+                : null,
+            travelDailyLimitReached:
+              typeof rec.travelDailyLimitReached === "boolean"
+                ? rec.travelDailyLimitReached
+                : null,
             enabled: rec.enabled !== false,
             error:
               typeof rec.error === "string" && rec.error.trim()
@@ -1613,6 +1705,16 @@ export class CodeBuddyAccountStore {
       checkinActive: null,
       checkinDate: null,
       checkinTodayDone: null,
+      travelAvailable: null,
+      travelHasBuddy: null,
+      travelBuddyName: null,
+      travelState: null,
+      travelLocationName: null,
+      travelArriveAt: null,
+      travelRewardType: null,
+      travelRewardAmount: null,
+      travelDate: null,
+      travelDailyLimitReached: null,
       enabled: true,
       error: null,
       status: "ready",
@@ -1714,6 +1816,16 @@ export class CodeBuddyAccountStore {
       checkinActive: null,
       checkinDate: null,
       checkinTodayDone: null,
+      travelAvailable: null,
+      travelHasBuddy: null,
+      travelBuddyName: null,
+      travelState: null,
+      travelLocationName: null,
+      travelArriveAt: null,
+      travelRewardType: null,
+      travelRewardAmount: null,
+      travelDate: null,
+      travelDailyLimitReached: null,
       enabled: true,
       error: null,
       status: "ready",
@@ -1910,6 +2022,58 @@ export class CodeBuddyAccountStore {
     slot.checkinActive = update.active;
     slot.checkinDate = today;
     slot.checkinTodayDone = update.todayCheckedIn;
+    slot.updatedAt = Date.now();
+    this.persist();
+  }
+
+  updateSlotTravel(
+    accountId: string,
+    update: {
+      available: boolean;
+      hasBuddy: boolean;
+      buddyName: string | null;
+      state: "idle" | "traveling" | "arrived";
+      locationName: string | null;
+      arriveAt: number | null;
+      rewardType: "credit" | "energy" | null;
+      rewardAmount: number | null;
+      dailyLimitReached: boolean;
+    },
+  ): void {
+    this.ensureLoaded();
+    const slot = this.find(accountId);
+    if (!slot || slot.kind !== "oauth") return;
+    const today = localDateStamp();
+    const normArriveAt =
+      typeof update.arriveAt === "number" &&
+      Number.isFinite(update.arriveAt) &&
+      update.arriveAt > 0
+        ? Math.round(update.arriveAt)
+        : null;
+    if (
+      slot.travelAvailable === update.available &&
+      slot.travelHasBuddy === update.hasBuddy &&
+      slot.travelBuddyName === update.buddyName &&
+      slot.travelState === update.state &&
+      slot.travelLocationName === update.locationName &&
+      slot.travelArriveAt === normArriveAt &&
+      slot.travelRewardType === update.rewardType &&
+      slot.travelRewardAmount === update.rewardAmount &&
+      slot.travelDate === today &&
+      slot.travelDailyLimitReached === update.dailyLimitReached
+    ) {
+      return;
+    }
+    slot.travelAvailable = update.available;
+    slot.travelHasBuddy = update.hasBuddy;
+    slot.travelBuddyName = update.buddyName;
+    slot.travelState = update.state;
+    slot.travelLocationName = update.locationName;
+    slot.travelArriveAt = normArriveAt;
+    slot.travelRewardType = update.rewardType;
+    slot.travelRewardAmount = update.rewardAmount;
+    slot.travelDate = today;
+    slot.travelDailyLimitReached = update.dailyLimitReached;
     slot.updatedAt = Date.now();
     this.persist();
   }
