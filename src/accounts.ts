@@ -1198,6 +1198,7 @@ export class CodeBuddyAccountStore {
   locale: string;
   quotaDetailsExpanded = false;
   private loaded = false;
+  private stickySessions = new Map<string, string>();
   private legacyCustomSlots: LegacyCustomSlot[] = [];
   private state: AccountsFileState = {
     version: 1,
@@ -1564,6 +1565,116 @@ export class CodeBuddyAccountStore {
     return this.state.accounts.find((a) => a.id === accountId);
   }
 
+  private isSlotSelectable(slot: AccountSlot, nowMs: number): boolean {
+    if (!slot.enabled) return false;
+    if (slot.status === "signedOut") return false;
+    if (
+      typeof slot.limitedUntil === "number" &&
+      Number.isFinite(slot.limitedUntil) &&
+      slot.limitedUntil > nowMs
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private rememberSticky(sessionId: string, accountId: string): void {
+    this.stickySessions.delete(sessionId);
+    this.stickySessions.set(sessionId, accountId);
+    if (this.stickySessions.size > 1000) {
+      const oldest = this.stickySessions.keys().next().value;
+      if (oldest !== undefined) this.stickySessions.delete(oldest);
+    }
+  }
+
+  forgetStickyAccount(accountId: string): void {
+    for (const [sid, bound] of this.stickySessions) {
+      if (bound === accountId) this.stickySessions.delete(sid);
+    }
+  }
+
+  resetStickySessions(): void {
+    this.stickySessions.clear();
+  }
+
+  selectAccountForHost(opts?: {
+    sessionId?: string;
+    strategy?: string;
+    exclude?: string[];
+    activeAccountId?: string | null;
+    nowMs?: number;
+  }): { accountId: string | null; strategy: string; reason?: string } {
+    this.ensureLoaded();
+    const nowMs = opts?.nowMs ?? Date.now();
+    const excluded = new Set(opts?.exclude ?? []);
+    const strategy =
+      (opts?.strategy?.trim() || this.state.balanceStrategy || "manual").trim();
+    const activeId = opts?.activeAccountId ?? this.state.activeAccountId;
+
+    const available = this.state.accounts.filter(
+      (a) => !excluded.has(a.id) && this.isSlotSelectable(a, nowMs),
+    );
+    if (available.length === 0) {
+      return { accountId: null, strategy, reason: "no_available_account" };
+    }
+
+    if (strategy === "manual") {
+      const active = activeId
+        ? available.find((a) => a.id === activeId)
+        : undefined;
+      if (active) return { accountId: active.id, strategy };
+      const fallbackActive = activeId
+        ? this.state.accounts.find(
+            (a) =>
+              a.id === activeId &&
+              !excluded.has(a.id) &&
+              a.enabled &&
+              a.status !== "signedOut",
+          )
+        : undefined;
+      if (fallbackActive) return { accountId: fallbackActive.id, strategy };
+      return { accountId: available[0].id, strategy };
+    }
+
+    if (strategy === "fill-first") {
+      const ready = available.find((a) => a.status === "ready");
+      return { accountId: (ready ?? available[0]).id, strategy };
+    }
+
+    if (opts?.sessionId) {
+      const kept = this.stickySessions.get(opts.sessionId);
+      if (kept) {
+        const hit = available.find((a) => a.id === kept);
+        if (hit) {
+          return { accountId: hit.id, strategy, reason: "sticky" };
+        }
+      }
+    }
+
+    const readyPool = available.filter((a) => a.status === "ready");
+    const pool = readyPool.length > 0 ? readyPool : available;
+
+    let picked: AccountSlot;
+    if (strategy === "most-remaining") {
+      picked = [...pool].sort((a, b) => {
+        const ra = a.remainingCredits ?? -1;
+        const rb = b.remainingCredits ?? -1;
+        return rb - ra;
+      })[0];
+    } else {
+      // round-robin
+      const idx = this.state.roundRobinCursor % pool.length;
+      this.state.roundRobinCursor = (idx + 1) % pool.length;
+      this.persist();
+      picked = pool[idx];
+    }
+
+    if (opts?.sessionId && picked) {
+      this.rememberSticky(opts.sessionId, picked.id);
+    }
+    return { accountId: picked?.id ?? null, strategy };
+  }
+
   selectAccount(
     explicitAccountId?: string | null,
     advance = false,
@@ -1582,29 +1693,8 @@ export class CodeBuddyAccountStore {
       if (active) return active;
       return enabled[0] ?? this.state.accounts[0] ?? null;
     }
-    if (enabled.length === 0) return null;
-    if (strategy === "fill-first") {
-      return enabled.find((a) => a.status === "ready") ?? enabled[0] ?? null;
-    }
-    if (strategy === "round-robin") {
-      const healthy = enabled.filter((a) => a.status === "ready");
-      const pool = healthy.length > 0 ? healthy : enabled;
-      const idx = this.state.roundRobinCursor % pool.length;
-      this.state.roundRobinCursor = (idx + 1) % pool.length;
-      this.persist();
-      return pool[idx] ?? null;
-    }
-    if (strategy === "most-remaining") {
-      const healthy = enabled.filter((a) => a.status === "ready");
-      const pool = healthy.length > 0 ? healthy : enabled;
-      const sorted = [...pool].sort((a, b) => {
-        const ra = a.remainingCredits ?? -1;
-        const rb = b.remainingCredits ?? -1;
-        return rb - ra;
-      });
-      return sorted[0] ?? null;
-    }
-    return enabled[0] ?? null;
+    const picked = this.selectAccountForHost({ strategy });
+    return picked.accountId ? (this.find(picked.accountId) ?? null) : null;
   }
 
   private uniqueId(prefix: string, seed: string): string {
@@ -1847,6 +1937,7 @@ export class CodeBuddyAccountStore {
       throw new Error(`Unknown CodeBuddy account: "${accountId}"`);
     }
     this.state.activeAccountId = target.id;
+    this.resetStickySessions();
     this.persist();
     return target;
   }
@@ -1886,6 +1977,7 @@ export class CodeBuddyAccountStore {
     const nextActive = this.state.activeAccountId
       ? (this.find(this.state.activeAccountId) ?? null)
       : null;
+    this.forgetStickyAccount(accountId);
     this.persist();
     return { removed, nextActive };
   }
@@ -1895,6 +1987,7 @@ export class CodeBuddyAccountStore {
     const target = this.find(accountId);
     if (!target) throw new Error(`Unknown CodeBuddy account: "${accountId}"`);
     target.enabled = enabled;
+    if (!enabled) this.forgetStickyAccount(accountId);
     target.updatedAt = Date.now();
     this.persist();
     return target;

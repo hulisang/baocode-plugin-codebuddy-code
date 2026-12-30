@@ -1,12 +1,298 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
+import * as kernelSdk from "@baocode/kernel-sdk";
 import { findExecutable, parseCliArgs } from "@baocode/kernel-sdk";
 import {
   authFileUnderHome,
   normalizePlatform,
   type HostLike,
 } from "./accounts.ts";
+
+interface SdkSubprocessLike {
+  pid: number;
+  stdin?: {
+    write(chunk: string | Uint8Array): unknown;
+    flush?: () => unknown;
+    end?: () => unknown;
+  } | number | null;
+  stdout?: ReadableStream<Uint8Array> | number | null;
+  stderr?: ReadableStream<Uint8Array> | number | null;
+  exited: Promise<number>;
+  kill?: (signal?: number | NodeJS.Signals) => void;
+}
+
+interface SdkProcessApi {
+  resolveSpawnCommand?: (
+    executable: string,
+    args: string[],
+    opts?: { env?: Record<string, string | undefined>; platform?: string },
+  ) => { command: string; args: string[] };
+  spawnProcessTree?: (
+    cmd: string[],
+    opts?: {
+      cwd?: string;
+      env?: Record<string, string>;
+      stdin?: "pipe" | "ignore";
+      stdout?: "pipe" | "ignore";
+      stderr?: "pipe" | "ignore";
+      windowsHide?: boolean;
+    },
+  ) => SdkSubprocessLike;
+  terminateProcessTree?: (
+    proc: SdkSubprocessLike,
+    opts?: { graceMs?: number; force?: boolean; closeStdin?: () => unknown },
+  ) => Promise<boolean>;
+  killProcessTreeBestEffort?: (
+    proc: SdkSubprocessLike,
+    opts?: { signal?: NodeJS.Signals; graceMs?: number },
+  ) => void;
+}
+
+const sdkProcessApi = kernelSdk as unknown as SdkProcessApi;
+
+interface ManagedChildProcess {
+  writeStdin(text: string): void;
+  onStdout(cb: (chunk: string) => void): void;
+  onStderr(cb: (chunk: string) => void): void;
+  onError(cb: (err: Error) => void): void;
+  onClose(cb: (code: number | null) => void): void;
+  terminate(): void;
+}
+
+function cleanEnvRecord(
+  env: Record<string, string | undefined>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+async function pumpTextStream(
+  stream: ReadableStream<Uint8Array> | number | null | undefined,
+  onChunk: (text: string) => void,
+): Promise<void> {
+  if (!stream || typeof stream === "number") return;
+  const reader = stream.getReader();
+  const decoder = new TextDecoder("utf-8");
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        const text = decoder.decode(value, { stream: true });
+        if (text) onChunk(text);
+      }
+    }
+    const tail = decoder.decode();
+    if (tail) onChunk(tail);
+  } catch {
+    // stream closed during termination
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function spawnManagedCli(
+  executable: string,
+  args: string[],
+  opts: {
+    env: Record<string, string | undefined>;
+    stdin: "pipe" | "ignore";
+    stderr: "pipe" | "ignore";
+  },
+): ManagedChildProcess {
+  const stdoutListeners: Array<(chunk: string) => void> = [];
+  const stderrListeners: Array<(chunk: string) => void> = [];
+  const errorListeners: Array<(err: Error) => void> = [];
+  const closeListeners: Array<(code: number | null) => void> = [];
+
+  if (
+    typeof sdkProcessApi.spawnProcessTree === "function" &&
+    typeof sdkProcessApi.resolveSpawnCommand === "function"
+  ) {
+    const cleanEnv = cleanEnvRecord(opts.env);
+    let proc: SdkSubprocessLike | null = null;
+    try {
+      const spec = sdkProcessApi.resolveSpawnCommand(executable, args, {
+        env: cleanEnv,
+      });
+      proc = sdkProcessApi.spawnProcessTree([spec.command, ...spec.args], {
+        env: cleanEnv,
+        stdin: opts.stdin,
+        stdout: "pipe",
+        stderr: opts.stderr,
+        windowsHide: true,
+      });
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      queueMicrotask(() => {
+        for (const cb of errorListeners) cb(error);
+      });
+      return {
+        writeStdin() {},
+        onStdout(cb) {
+          stdoutListeners.push(cb);
+        },
+        onStderr(cb) {
+          stderrListeners.push(cb);
+        },
+        onError(cb) {
+          errorListeners.push(cb);
+        },
+        onClose(cb) {
+          closeListeners.push(cb);
+        },
+        terminate() {},
+      };
+    }
+
+    const activeProc = proc;
+    let closed = false;
+    const stdoutDone = pumpTextStream(activeProc.stdout, (chunk) => {
+      for (const cb of stdoutListeners) cb(chunk);
+    });
+    const stderrDone =
+      opts.stderr === "pipe"
+        ? pumpTextStream(activeProc.stderr, (chunk) => {
+            for (const cb of stderrListeners) cb(chunk);
+          })
+        : Promise.resolve();
+
+    activeProc.exited
+      .then(async (code) => {
+        await Promise.allSettled([stdoutDone, stderrDone]);
+        if (closed) return;
+        closed = true;
+        for (const cb of closeListeners) cb(typeof code === "number" ? code : null);
+      })
+      .catch(() => {
+        if (closed) return;
+        closed = true;
+        for (const cb of closeListeners) cb(null);
+      });
+
+    let terminating = false;
+    return {
+      writeStdin(text) {
+        const stdin = activeProc.stdin;
+        if (!stdin || typeof stdin === "number") return;
+        try {
+          stdin.write(text);
+          stdin.flush?.();
+        } catch {
+          // ignore write failure if process exited
+        }
+      },
+      onStdout(cb) {
+        stdoutListeners.push(cb);
+      },
+      onStderr(cb) {
+        stderrListeners.push(cb);
+      },
+      onError(cb) {
+        errorListeners.push(cb);
+      },
+      onClose(cb) {
+        closeListeners.push(cb);
+      },
+      terminate() {
+        if (terminating) return;
+        terminating = true;
+        if (typeof sdkProcessApi.terminateProcessTree === "function") {
+          void sdkProcessApi.terminateProcessTree(activeProc, {
+            graceMs: 1200,
+          });
+        } else if (typeof sdkProcessApi.killProcessTreeBestEffort === "function") {
+          sdkProcessApi.killProcessTreeBestEffort(activeProc, {
+            signal: "SIGTERM",
+            graceMs: 1200,
+          });
+        } else {
+          try {
+            activeProc.kill?.("SIGTERM");
+          } catch {
+            // ignore
+          }
+        }
+      },
+    };
+  }
+
+  // Fallback for older BaoCode hosts without SDK process-tree primitives
+  const useShell =
+    process.platform === "win32" && /\.(cmd|bat)$/i.test(executable);
+  const child = spawn(executable, args, {
+    stdio: [opts.stdin, "pipe", opts.stderr],
+    shell: useShell,
+    windowsHide: true,
+    env: opts.env as NodeJS.ProcessEnv,
+  });
+
+  child.stdout?.on("data", (d) => {
+    const chunk = d.toString();
+    for (const cb of stdoutListeners) cb(chunk);
+  });
+  child.stderr?.on("data", (d) => {
+    const chunk = d.toString();
+    for (const cb of stderrListeners) cb(chunk);
+  });
+  child.on("error", (err) => {
+    for (const cb of errorListeners) cb(err);
+  });
+  child.on("close", (code) => {
+    for (const cb of closeListeners) cb(code);
+  });
+
+  let terminating = false;
+  return {
+    writeStdin(text) {
+      try {
+        child.stdin?.write(text);
+      } catch {
+        // ignore write failure if process exited
+      }
+    },
+    onStdout(cb) {
+      stdoutListeners.push(cb);
+    },
+    onStderr(cb) {
+      stderrListeners.push(cb);
+    },
+    onError(cb) {
+      errorListeners.push(cb);
+    },
+    onClose(cb) {
+      closeListeners.push(cb);
+    },
+    terminate() {
+      if (terminating || child.exitCode !== null || !child.pid) return;
+      terminating = true;
+      try {
+        if (process.platform === "win32") {
+          spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+          });
+        } else {
+          child.kill("SIGTERM");
+        }
+      } catch {
+        try {
+          child.kill();
+        } catch {
+          // ignore
+        }
+      }
+    },
+  };
+}
 
 export interface KernelOptionShape {
   id: string;
@@ -371,58 +657,36 @@ function buildChildEnv(
   return env;
 }
 
-function killProcessTree(proc: ChildProcessWithoutNullStreams): void {
-  if (proc.exitCode !== null || !proc.pid) return;
-  try {
-    if (process.platform === "win32") {
-      spawn("taskkill", ["/pid", String(proc.pid), "/T", "/F"], {
-        stdio: "ignore",
-      });
-    } else {
-      proc.kill("SIGTERM");
-    }
-  } catch {
-    try {
-      proc.kill();
-    } catch {
-      // ignore
-    }
-  }
-}
-
 export async function readCliVersion(
   executable: string,
   env: Record<string, string | undefined>,
 ): Promise<string | null> {
   return new Promise((resolve) => {
-    const useShell =
-      process.platform === "win32" && /\.(cmd|bat)$/i.test(executable);
+    let settled = false;
     let out = "";
-    const proc = spawn(executable, ["--version"], {
-      stdio: ["ignore", "pipe", "ignore"],
-      shell: useShell,
-      env: env as NodeJS.ProcessEnv,
+    const proc = spawnManagedCli(executable, ["--version"], {
+      env,
+      stdin: "ignore",
+      stderr: "ignore",
     });
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
     const timer = setTimeout(() => {
-      try {
-        proc.kill();
-      } catch {
-        // ignore
-      }
-      resolve(null);
+      proc.terminate();
+      finish(null);
     }, 5000);
-    proc.stdout.on("data", (d) => {
-      out += d.toString();
+    proc.onStdout((d) => {
+      out += d;
     });
-    proc.on("error", () => {
-      clearTimeout(timer);
-      resolve(null);
-    });
-    proc.on("close", (code) => {
-      clearTimeout(timer);
-      if (code !== 0) return resolve(null);
+    proc.onError(() => finish(null));
+    proc.onClose((code) => {
+      if (code !== 0) return finish(null);
       const line = out.trim().split(/\r?\n/)[0]?.trim();
-      resolve(line || null);
+      finish(line || null);
     });
   });
 }
@@ -454,8 +718,6 @@ export async function probeCodeBuddySession(
 
   const version = await readCliVersion(executable, host.env);
   const args = ["--acp", ...extraArgsFromConfig(host)];
-  const useShell =
-    process.platform === "win32" && /\.(cmd|bat)$/i.test(executable);
   const timeoutMs =
     opts.timeoutMs ?? (opts.probePerModelSettings ? 35000 : 15000);
 
@@ -467,10 +729,10 @@ export async function probeCodeBuddySession(
     const effortsByModel: Record<string, KernelOptionShape[]> = {};
     const contextsByModel: Record<string, KernelOptionShape[]> = {};
 
-    const proc = spawn(executable, args, {
-      stdio: ["pipe", "pipe", "pipe"],
-      shell: useShell,
+    const proc = spawnManagedCli(executable, args, {
       env: buildChildEnv(host.env, opts.envPatch, opts.unsetKeys),
+      stdin: "pipe",
+      stderr: "pipe",
     });
 
     const finish = (res: ProbeResult) => {
@@ -478,7 +740,7 @@ export async function probeCodeBuddySession(
       settled = true;
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
-      killProcessTree(proc);
+      proc.terminate();
       resolve(res);
     };
 
@@ -526,11 +788,7 @@ export async function probeCodeBuddySession(
     }, timeoutMs);
 
     const send = (payload: unknown) => {
-      try {
-        proc.stdin.write(`${JSON.stringify(payload)}\n`);
-      } catch {
-        // ignore write failure if process exited
-      }
+      proc.writeStdin(`${JSON.stringify(payload)}\n`);
     };
 
     const finishWithModels = () => {
@@ -567,12 +825,12 @@ export async function probeCodeBuddySession(
 
     let buf = "";
     let stderrTail = "";
-    proc.stderr.on("data", (d) => {
-      stderrTail = (stderrTail + d.toString()).slice(-800);
+    proc.onStderr((d) => {
+      stderrTail = (stderrTail + d).slice(-800);
     });
 
-    proc.stdout.on("data", (d) => {
-      buf += d.toString();
+    proc.onStdout((d) => {
+      buf += d;
       const lines = buf.split(/\r?\n/);
       buf = lines.pop() ?? "";
       for (const line of lines) {
@@ -673,7 +931,7 @@ export async function probeCodeBuddySession(
       }
     });
 
-    proc.on("error", (err) => {
+    proc.onError((err) => {
       finish({
         authenticated: false,
         version,
@@ -686,7 +944,7 @@ export async function probeCodeBuddySession(
       });
     });
 
-    proc.on("close", () => {
+    proc.onClose(() => {
       finish({
         authenticated: false,
         version,
@@ -706,7 +964,7 @@ export async function probeCodeBuddySession(
       params: {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: "baocode-codebuddy-code", version: "0.4.1" },
+        clientInfo: { name: "baocode-codebuddy-code", version: "0.9.9" },
       },
     });
   });
@@ -743,20 +1001,18 @@ export async function signInCodeBuddyOAuth(
   }
 
   const args = ["--acp", ...extraArgsFromConfig(host)];
-  const useShell =
-    process.platform === "win32" && /\.(cmd|bat)$/i.test(executable);
   const timeoutMs = opts.timeoutMs ?? 180000;
 
   return new Promise((resolve, reject) => {
     let settled = false;
     let openedUrl = false;
-    const proc = spawn(executable, args, {
-      stdio: ["pipe", "pipe", "pipe"],
-      shell: useShell,
+    const proc = spawnManagedCli(executable, args, {
       env: buildChildEnv(host.env, envPatch, [
         "CODEBUDDY_API_KEY",
         "CODEBUDDY_AUTH_TOKEN",
       ]),
+      stdin: "pipe",
+      stderr: "pipe",
     });
 
     const settle = (fn: () => void) => {
@@ -764,7 +1020,7 @@ export async function signInCodeBuddyOAuth(
       settled = true;
       clearTimeout(timer);
       opts.signal.removeEventListener("abort", onAbort);
-      killProcessTree(proc);
+      proc.terminate();
       fn();
     };
 
@@ -780,21 +1036,17 @@ export async function signInCodeBuddyOAuth(
     }, timeoutMs);
 
     const send = (payload: unknown) => {
-      try {
-        proc.stdin.write(`${JSON.stringify(payload)}\n`);
-      } catch {
-        // ignore
-      }
+      proc.writeStdin(`${JSON.stringify(payload)}\n`);
     };
 
     let buf = "";
     let stderrTail = "";
-    proc.stderr.on("data", (d) => {
-      stderrTail = (stderrTail + d.toString()).slice(-800);
+    proc.onStderr((d) => {
+      stderrTail = (stderrTail + d).slice(-800);
     });
 
-    proc.stdout.on("data", (d) => {
-      buf += d.toString();
+    proc.onStdout((d) => {
+      buf += d;
       const lines = buf.split(/\r?\n/);
       buf = lines.pop() ?? "";
       for (const line of lines) {
@@ -856,8 +1108,8 @@ export async function signInCodeBuddyOAuth(
       }
     });
 
-    proc.on("error", (err) => settle(() => reject(err)));
-    proc.on("close", () => {
+    proc.onError((err) => settle(() => reject(err)));
+    proc.onClose(() => {
       const authPath = authFileUnderHome(
         opts.stagingHome,
         host.platform || process.platform,
@@ -880,7 +1132,7 @@ export async function signInCodeBuddyOAuth(
       params: {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: "baocode-codebuddy-code", version: "0.4.1" },
+        clientInfo: { name: "baocode-codebuddy-code", version: "0.9.9" },
       },
     });
   });

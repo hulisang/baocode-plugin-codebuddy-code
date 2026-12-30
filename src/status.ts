@@ -2902,6 +2902,16 @@ export function ensureTravelScheduler(
   scheduleTravelTick(inst, opts?.triggerNow === true);
 }
 
+export function disposeTravelSchedulers(): void {
+  for (const inst of travelSchedulers.values()) {
+    if (inst.timer) {
+      clearTimeout(inst.timer);
+      inst.timer = null;
+    }
+  }
+  travelSchedulers.clear();
+}
+
 export async function runAddApiKeyFlow(
   host: ExtendedHost,
   preset?: { label?: string | null; environment?: CodeBuddyEnvironment },
@@ -3920,6 +3930,25 @@ export function createAccountsHandler() {
           message: err instanceof Error ? err.message : String(err),
         };
       }
+    },
+
+    async selectAccount(
+      ctx: ExtendedHost,
+      opts?: {
+        sessionId?: string;
+        model?: string;
+        strategy?: string;
+        activeAccountId?: string | null;
+        exclude?: string[];
+      },
+    ) {
+      const store = accountStoreFor(ctx);
+      return store.selectAccountForHost({
+        sessionId: opts?.sessionId,
+        strategy: opts?.strategy,
+        activeAccountId: opts?.activeAccountId,
+        exclude: opts?.exclude,
+      });
     },
 
     async refreshQuota(

@@ -21,6 +21,7 @@ import { fetchQuotaForAuthFile, registerKnownModels } from "./quota.ts";
 import {
   buildStatusPanel,
   createAccountsHandler,
+  disposeTravelSchedulers,
   ensureTravelScheduler,
   publishActiveQuota,
   runAddApiKeyFlow,
@@ -162,6 +163,10 @@ export default {
 
   async warm(ctx: ExtendedHost) {
     ensureTravelScheduler(ctx, { triggerNow: true });
+  },
+
+  async shutdown() {
+    disposeTravelSchedulers();
   },
 
   async checkHealth(ctx: ExtendedHost) {
@@ -325,7 +330,6 @@ export default {
     activeActions.add(ctx);
     try {
       signal.throwIfAborted();
-      ctx.reportActionProgress?.(id, null);
       if (id === "addApiKey") {
         return await runAddApiKeyFlow(ctx, {
           label:
@@ -401,17 +405,32 @@ export default {
         };
       }
       if (id === "refreshQuota") {
+        ctx.reportActionProgress?.(
+          id,
+          null,
+          t("Refreshing quota...", "正在刷新额度..."),
+        );
         return await accountsHandler.refreshQuota(ctx, undefined, signal);
       }
       if (id === "toggleQuotaDetails") {
         return runToggleQuotaDetailsFlow(ctx);
       }
       if (id === "dailyCheckin") {
+        ctx.reportActionProgress?.(
+          id,
+          null,
+          t("Running daily check-in...", "正在执行每日签到..."),
+        );
         const accountId =
           typeof params?.accountId === "string" ? params.accountId : null;
         return await runDailyCheckinFlow(ctx, signal, accountId);
       }
       if (id.startsWith("dailyCheckin:")) {
+        ctx.reportActionProgress?.(
+          id,
+          null,
+          t("Running daily check-in...", "正在执行每日签到..."),
+        );
         const accountId = id.slice("dailyCheckin:".length).trim();
         return await runDailyCheckinFlow(ctx, signal, accountId);
       }
@@ -451,6 +470,11 @@ export default {
         });
       }
       if (id === "catTravelClaim") {
+        ctx.reportActionProgress?.(
+          id,
+          null,
+          t("Claiming travel reward...", "正在领取猫猫旅行奖励..."),
+        );
         const accountId =
           typeof params?.accountId === "string" ? params.accountId : null;
         return await runCatTravelFlow(ctx, signal, {
@@ -459,6 +483,11 @@ export default {
         });
       }
       if (id.startsWith("catTravelClaim:")) {
+        ctx.reportActionProgress?.(
+          id,
+          null,
+          t("Claiming travel reward...", "正在领取猫猫旅行奖励..."),
+        );
         const accountId = id.slice("catTravelClaim:".length).trim();
         return await runCatTravelFlow(ctx, signal, {
           accountId,

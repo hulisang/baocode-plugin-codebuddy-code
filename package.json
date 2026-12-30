@@ -1,6 +1,6 @@
 {
   "name": "baocode-plugin-codebuddy-code",
-  "version": "0.9.8",
+  "version": "0.9.9",
   "description": "Connect Tencent CodeBuddy Code CLI to BaoCode over ACP with isolated browser OAuth, API key slots, shared models.json custom models, and Credits quota tracking",
   "type": "module",
   "license": "MIT",
@@ -177,6 +177,10 @@
     "configSchema": {
       "binaryPath": {
         "type": "string",
+        "group": {
+          "en": "Runtime",
+          "zh": "运行环境"
+        },
         "title": {
           "en": "CLI path",
           "zh": "CLI 路径"
@@ -189,6 +193,10 @@
       },
       "extraArgs": {
         "type": "string",
+        "group": {
+          "en": "Runtime",
+          "zh": "运行环境"
+        },
         "title": {
           "en": "Extra CLI arguments",
           "zh": "额外启动参数"
@@ -200,6 +208,10 @@
       },
       "environment": {
         "type": "enum",
+        "group": {
+          "en": "Fallback credentials",
+          "zh": "默认凭证（兜底）"
+        },
         "title": {
           "en": "Fallback region / edition",
           "zh": "默认区域 / 版本"
@@ -241,6 +253,10 @@
       },
       "apiKey": {
         "type": "string",
+        "group": {
+          "en": "Fallback credentials",
+          "zh": "默认凭证（兜底）"
+        },
         "title": {
           "en": "Fallback API key",
           "zh": "默认 API 密钥"
@@ -253,6 +269,10 @@
       },
       "authToken": {
         "type": "string",
+        "group": {
+          "en": "Fallback credentials",
+          "zh": "默认凭证（兜底）"
+        },
         "title": {
           "en": "Fallback auth token",
           "zh": "默认认证令牌"
@@ -265,6 +285,10 @@
       },
       "autoClaimTravel": {
         "type": "boolean",
+        "group": {
+          "en": "Cat travel automation",
+          "zh": "猫猫旅行自动化"
+        },
         "title": {
           "en": "Auto-claim cat travel rewards",
           "zh": "猫猫旅行到点自动领奖"
@@ -277,6 +301,10 @@
       },
       "autoDepartTravel": {
         "type": "boolean",
+        "group": {
+          "en": "Cat travel automation",
+          "zh": "猫猫旅行自动化"
+        },
         "title": {
           "en": "Auto-depart cat travel daily",
           "zh": "每日自动派出猫猫旅行"
