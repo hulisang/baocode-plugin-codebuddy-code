@@ -28,10 +28,13 @@ import {
   runAddCustomProviderFlow,
   runAddOAuthInteractiveFlow,
   runCatTravelFlow,
+  runCheckUpdateFlow,
   runDailyCheckinFlow,
   runEditCustomModelFlow,
+  runInstallCliFlow,
   runRemoveCustomModelFlow,
   runToggleQuotaDetailsFlow,
+  runUpdateCliFlow,
   type ExtendedHost,
 } from "./status.ts";
 
@@ -395,6 +398,15 @@ export default {
           label:
             typeof params?.label === "string" ? params.label : undefined,
         });
+      }
+      if (id === "checkUpdate") {
+        return await runCheckUpdateFlow(ctx, signal);
+      }
+      if (id === "install") {
+        return await runInstallCliFlow(ctx, signal);
+      }
+      if (id === "update") {
+        return await runUpdateCliFlow(ctx, signal);
       }
       if (id === "refreshModels" || id === "refresh") {
         return {

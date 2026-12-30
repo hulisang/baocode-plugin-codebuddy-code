@@ -24,9 +24,15 @@ import {
   type ReasoningEffort,
 } from "./accounts.ts";
 import {
+  extractSemver,
+  fetchLatestCliVersion,
+  isNewerSemver,
+  nativeInstallCommand,
   probeCodeBuddySession,
   readCliVersion,
   resolveExecutable,
+  runCliNativeInstall,
+  runCliSelfUpdate,
   signInCodeBuddyOAuth,
 } from "./acp-auth.ts";
 import {
@@ -295,9 +301,266 @@ interface CachedStatusPanelState {
   quotaSummary: QuotaSummary | null;
   quotaError: string | null;
   isApiKey: boolean;
+  executable: string | null;
+  version: string | null;
 }
 
 const cachedStatusPanels = new Map<string, CachedStatusPanelState>();
+const latestCliVersions = new Map<string, string>();
+
+function buildCliCard(
+  host: ExtendedHost,
+  executable: string | null,
+  version: string | null,
+  latestVersion: string | null,
+) {
+  const outdated = isNewerSemver(version, latestVersion);
+  const installCmd = nativeInstallCommand(host.platform);
+
+  const badge = !executable
+    ? { label: t("Not installed", "未安装"), tone: "warning" as const }
+    : outdated
+      ? { label: t("Update available", "有新版本"), tone: "accent" as const }
+      : latestVersion
+        ? { label: t("Up to date", "已是最新"), tone: "success" as const }
+        : { label: t("Installed", "已安装"), tone: "success" as const };
+
+  const actions: Array<Record<string, unknown>> = [];
+  if (!executable) {
+    actions.push({
+      id: "install",
+      icon: "cloud-download",
+      style: "primary",
+      label: t("Install", "安装"),
+      busyLabel: t("Installing…", "正在安装…"),
+      confirm: t(
+        "Install CodeBuddy Code CLI using the official native installer?",
+        "使用官方原生安装脚本安装 CodeBuddy Code CLI？",
+      ),
+    });
+  } else {
+    if (outdated && latestVersion) {
+      actions.push({
+        id: "update",
+        icon: "cloud-download",
+        style: "primary",
+        label: t("Update", "更新"),
+        busyLabel: t("Updating…", "正在更新…"),
+        confirm: t(
+          `Update CodeBuddy Code CLI to ${latestVersion}?`,
+          `将 CodeBuddy Code CLI 更新到 ${latestVersion}？`,
+        ),
+      });
+    }
+    actions.push({
+      id: "checkUpdate",
+      icon: "refresh",
+      style: "default",
+      label: t("Check for updates", "检查更新"),
+      busyLabel: t("Checking…", "正在检查…"),
+    });
+  }
+
+  const rows: Array<Record<string, unknown>> = executable
+    ? [
+        {
+          label: t("Version", "版本"),
+          value: version ?? "—",
+          monospace: true,
+        },
+        ...(latestVersion
+          ? [
+              {
+                label: t("Latest", "最新版"),
+                value: latestVersion,
+                monospace: true,
+              },
+            ]
+          : []),
+        {
+          label: t("Path", "路径"),
+          value: executable,
+          monospace: true,
+        },
+      ]
+    : [
+        {
+          label: t("Status", "状态"),
+          value: t("Not found", "未找到"),
+        },
+        {
+          label: t("Install", "安装命令"),
+          value: installCmd,
+          copyValue: installCmd,
+          monospace: true,
+        },
+      ];
+
+  const banner =
+    executable && outdated && latestVersion
+      ? {
+          tone: "info" as const,
+          message: t(
+            `CodeBuddy CLI ${latestVersion} is available (current: ${version ?? "unknown"}). Click Update to upgrade.`,
+            `发现 CodeBuddy CLI 新版本 ${latestVersion}（当前：${version ?? "未知"}），点击「更新」即可升级。`,
+          ),
+        }
+      : undefined;
+
+  return {
+    id: "cli",
+    title: t("CodeBuddy Code CLI", "CodeBuddy Code CLI"),
+    badge,
+    actions,
+    rows,
+    ...(banner ? { banner } : {}),
+  };
+}
+
+export async function runCheckUpdateFlow(
+  host: ExtendedHost,
+  signal: AbortSignal,
+) {
+  const store = accountStoreFor(host);
+  host.reportActionProgress?.(
+    "checkUpdate",
+    null,
+    t("Checking for updates…", "正在检查 CodeBuddy CLI 更新…"),
+  );
+  const latest = await fetchLatestCliVersion(signal);
+  latestCliVersions.set(store.root, latest);
+
+  const executable = resolveExecutable(host);
+  const current = executable
+    ? await readCliVersion(executable, host.env)
+    : null;
+  const outdated = isNewerSemver(current, latest);
+
+  const cached = cachedStatusPanels.get(store.root);
+  if (cached && typeof host.reportStatusUpdated === "function") {
+    const nextCliCard = buildCliCard(host, executable, current, latest);
+    const nextCards = cached.panel.cards.map((card) =>
+      card.id === "cli" ? nextCliCard : card,
+    );
+    const nextPanel = {
+      ...cached.panel,
+      cards: nextCards,
+      version: current ?? cached.version,
+      latestVersion: latest,
+    };
+    cached.panel = nextPanel;
+    cached.executable = executable;
+    cached.version = current ?? cached.version;
+    host.reportStatusUpdated(nextPanel);
+  }
+
+  return {
+    ok: true,
+    refreshStatus: !cached || typeof host.reportStatusUpdated !== "function",
+    data: { latestVersion: latest, currentVersion: current, outdated },
+    message: outdated
+      ? t(
+          `CodeBuddy CLI ${latest} is available (current: ${current ?? "unknown"}). Click Update to upgrade.`,
+          `发现 CodeBuddy CLI 新版本 ${latest}（当前：${current ?? "未知"}），点击「更新」即可升级。`,
+        )
+      : current
+        ? t(
+            `CodeBuddy CLI is up to date (${current}).`,
+            `CodeBuddy CLI 已是最新版本（${current}）。`,
+          )
+        : t(
+            `Latest CodeBuddy CLI: ${latest}.`,
+            `CodeBuddy CLI 最新版本为 ${latest}。`,
+          ),
+  };
+}
+
+export async function runInstallCliFlow(
+  host: ExtendedHost,
+  signal: AbortSignal,
+) {
+  const store = accountStoreFor(host);
+  host.reportActionProgress?.(
+    "install",
+    null,
+    t("Installing CodeBuddy Code CLI…", "正在通过原生脚本安装 CodeBuddy Code CLI…"),
+  );
+  const res = await runCliNativeInstall(host, signal);
+  if (!res.ok) {
+    return {
+      ok: false,
+      refreshStatus: true,
+      message: t(
+        `Installation failed: ${res.error ?? "unknown error"}`,
+        `安装失败：${res.error ?? "未知错误"}`,
+      ),
+    };
+  }
+  const installedVer = extractSemver(res.version);
+  if (installedVer) {
+    latestCliVersions.set(store.root, installedVer);
+  }
+  return {
+    ok: true,
+    refreshStatus: true,
+    refreshModels: true,
+    message: installedVer
+      ? t(
+          `Installed CodeBuddy Code CLI ${installedVer}.`,
+          `已安装 CodeBuddy Code CLI ${installedVer}。`,
+        )
+      : t("Installed CodeBuddy Code CLI.", "已安装 CodeBuddy Code CLI。"),
+  };
+}
+
+export async function runUpdateCliFlow(
+  host: ExtendedHost,
+  signal: AbortSignal,
+) {
+  const store = accountStoreFor(host);
+  const executable = resolveExecutable(host);
+  if (!executable) {
+    return runInstallCliFlow(host, signal);
+  }
+  const beforeVer = await readCliVersion(executable, host.env);
+  host.reportActionProgress?.(
+    "update",
+    null,
+    t("Updating CodeBuddy Code CLI…", "正在更新 CodeBuddy Code CLI…"),
+  );
+  const res = await runCliSelfUpdate(host, executable, signal);
+  if (!res.ok) {
+    return {
+      ok: false,
+      refreshStatus: true,
+      message: t(
+        `Update failed: ${res.error ?? "unknown error"}`,
+        `更新失败：${res.error ?? "未知错误"}`,
+      ),
+    };
+  }
+  const afterVer = extractSemver(res.version) ?? beforeVer;
+  if (afterVer) {
+    latestCliVersions.set(store.root, afterVer);
+  }
+  return {
+    ok: true,
+    refreshStatus: true,
+    refreshModels: true,
+    message:
+      res.updated && afterVer && afterVer !== extractSemver(beforeVer)
+        ? t(
+            `Updated CodeBuddy Code CLI to ${afterVer}.`,
+            `已将 CodeBuddy Code CLI 更新至 ${afterVer}。`,
+          )
+        : afterVer
+          ? t(
+              `CodeBuddy Code CLI is already up to date (${afterVer}).`,
+              `CodeBuddy Code CLI 已是最新版本（${afterVer}）。`,
+            )
+          : t("CodeBuddy Code CLI updated.", "CodeBuddy Code CLI 更新完成。"),
+  };
+}
 
 export function publishActiveQuota(
   host: ExtendedHost,
@@ -3225,39 +3488,19 @@ export async function buildStatusPanel(host: ExtendedHost) {
 
   const executable = resolveExecutable(host);
   const version = executable ? await readCliVersion(executable, host.env) : null;
+  const latestVersion = latestCliVersions.get(store.root) ?? null;
 
-  const cliCard = {
-    id: "cli",
-    title: t("CodeBuddy Code CLI", "CodeBuddy Code CLI"),
-    rows: [
-      {
-        label: t("Status", "状态"),
-        value: executable
-          ? t("Installed", "已安装")
-          : t("Not found", "未找到"),
-      },
-      ...(executable
-        ? [{ label: t("Path", "路径"), value: executable, monospace: true }]
-        : [
-            {
-              label: t("Install", "安装命令"),
-              value: INSTALL_COMMAND,
-              copyValue: INSTALL_COMMAND,
-              monospace: true,
-            },
-          ]),
-      ...(version ? [{ label: t("Version", "版本"), value: version }] : []),
-    ],
-  };
+  const cliCard = buildCliCard(host, executable, version, latestVersion);
 
   if (!executable) {
     return {
       cards: [cliCard],
       version,
+      latestVersion,
       setupStage: "needsInstall",
       setupMessage: t(
-        "Install @tencent-ai/codebuddy-code to get started.",
-        "请先安装 @tencent-ai/codebuddy-code。",
+        "Install CodeBuddy Code CLI to get started.",
+        "请先安装 CodeBuddy Code CLI。",
       ),
     };
   }
@@ -3322,6 +3565,7 @@ export async function buildStatusPanel(host: ExtendedHost) {
           customModelsCard,
         ],
         version,
+        latestVersion,
         account: null,
         setupStage: "needsSignIn",
         setupMessage: t(
@@ -3370,6 +3614,7 @@ export async function buildStatusPanel(host: ExtendedHost) {
         customModelsCard,
       ],
       version: probe.version ?? version,
+      latestVersion,
       account: probe.authenticated ? "API Key" : null,
       setupStage: probe.authenticated ? "ready" : "needsSignIn",
       ...(probe.authenticated
@@ -3555,6 +3800,7 @@ export async function buildStatusPanel(host: ExtendedHost) {
         ...(travelCard ? [travelCard] : []),
       ],
       version: probe.version ?? version,
+      latestVersion,
       account: active.label,
       setupStage: probe.authenticated ? "ready" : "needsSignIn",
       ...(probe.authenticated
@@ -3571,6 +3817,8 @@ export async function buildStatusPanel(host: ExtendedHost) {
       quotaSummary,
       quotaError,
       isApiKey: false,
+      executable,
+      version: probe.version ?? version,
     });
     return panel;
   }
@@ -3607,6 +3855,7 @@ export async function buildStatusPanel(host: ExtendedHost) {
       ...(travelCard ? [travelCard] : []),
     ],
     version: probe.version ?? version,
+    latestVersion,
     account: active.label,
     setupStage: probe.authenticated ? "ready" : "needsSignIn",
     ...(probe.authenticated
@@ -3623,6 +3872,8 @@ export async function buildStatusPanel(host: ExtendedHost) {
     quotaSummary: null,
     quotaError: null,
     isApiKey: true,
+    executable,
+    version: probe.version ?? version,
   });
   return panel;
 }

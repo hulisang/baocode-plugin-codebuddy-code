@@ -12,6 +12,7 @@
 - **只读 Credits 额度追踪与明细折叠**：使用当前 `accessToken` 只读查询 `get-user-resource`（从不主动轮换 `refreshToken`），支持周期包与一次性积分包统计及模型倍率展示。账号卡片默认单行显示总 `Credits` 进度条，点击操作栏「展开 / 收起额度明细」可通过本地缓存秒切各积分包明细。
 - **紧凑版 Buddy 加油站每日签到**：所有 OAuth 账号合并在一张签到卡片中，每个有活动的账号仅占一行并带连签天数、累计 Credits、状态徽章与行内签到按钮；活动截止日期与暂无活动的账号折叠进副标题。支持单账号签到与一键全部签到，幂等且不轮换 `refreshToken`。
 - **WorkBuddy 成长空间猫猫旅行（派送与到点自动领奖）**：直接复用插件 OAuth 槽位令牌查询与操作猫猫旅行（不轮换 `refreshToken`）。支持弹窗手动选择旅行地点或自动选取奖励上限最高地点、多账号紧凑状态卡片、到点自动领取旅行奖励并实时刷新 Credits（默认开启，支持启动/唤醒自动补领），以及可选的每日自动派出开关。
+- **CLI 一键安装与更新**：状态面板中的 CodeBuddy Code CLI 卡片支持直接「检查更新」、未安装时一键调用官方原生脚本「安装」，以及发现新版本时一键执行 `codebuddy update` 原地升级。
 - **完整 ACP 能力**：实时模型列表、权限模式（`default / acceptEdits / plan / auto / dontAsk / bypassPermissions / fullAccess`）、推理强度（`thought_level`）、上下文窗口切换（`context_window`）、斜杠命令与已安装技能、图片输入、文件编辑监听、上下文用量与 MCP 转发。
 
 ## 快速开始
@@ -45,7 +46,7 @@ https://github.com/hulisang/baocode-plugin-codebuddy-code
 或直接按标签安装指定版本：
 
 ```text
-github:hulisang/baocode-plugin-codebuddy-code#v0.9.9
+github:hulisang/baocode-plugin-codebuddy-code#v0.10.0
 ```
 
 本地开发链接方式：
@@ -78,6 +79,7 @@ git clone https://github.com/hulisang/baocode-plugin-codebuddy-code.git
 
 | 操作 | 说明 |
 | --- | --- |
+| **CLI 安装 / 检查更新 / 更新**（`install` / `checkUpdate` / `update`） | 在 CLI 状态卡中检测官方最新稳定版、未安装时一键执行官方原生脚本安装、有新版本时一键执行 `codebuddy update` 升级 |
 | **浏览器登录新账号**（`addOAuth`） | 弹窗选择区域/登录通道（默认跟随插件设置）与备注名，在隔离目录中完成独立 OAuth 登录 |
 | **添加 API Key**（`addApiKey`） | 表单录入 `CODEBUDDY_API_KEY`、后端版本与备注名，加密存入系统密钥链 |
 | **添加自定义模型**（`addCustomProvider`） | 单弹窗录入模型 ID、接口地址、API Key、上下文档位、最大输出、能力开关与推理档位 |

@@ -6,6 +6,7 @@ import { findExecutable, parseCliArgs } from "@baocode/kernel-sdk";
 import {
   authFileUnderHome,
   normalizePlatform,
+  realUserHomeDir,
   type HostLike,
 } from "./accounts.ts";
 
@@ -624,16 +625,254 @@ export function parseModelConfigOptions(raw: unknown): Record<string, unknown> {
   return patch;
 }
 
+const LATEST_RELEASE_URL =
+  "https://acc-1258344699.cos.accelerate.myqcloud.com/@tencent-ai/codebuddy-code/releases/latest";
+const NATIVE_INSTALL_PS1_URL = "https://www.codebuddy.cn/cli/install.ps1";
+const NATIVE_INSTALL_SH_URL = "https://www.codebuddy.cn/cli/install.sh";
+
+export function nativeInstallCommand(platform?: string): string {
+  return normalizePlatform(platform) === "win32"
+    ? `irm ${NATIVE_INSTALL_PS1_URL} | iex`
+    : `curl -fsSL ${NATIVE_INSTALL_SH_URL} | bash`;
+}
+
+export function extractSemver(raw?: string | null): string | null {
+  if (typeof raw !== "string") return null;
+  const m = raw
+    .trim()
+    .match(/(?:^|[^\d.])v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=$|[^0-9A-Za-z.-])/);
+  return m ? m[1] : null;
+}
+
+export function isNewerSemver(
+  current: string | null | undefined,
+  latest: string | null | undefined,
+): boolean {
+  const cur = extractSemver(current);
+  const lat = extractSemver(latest);
+  if (!cur || !lat || cur === lat) return false;
+  const splitVer = (v: string) => {
+    const dash = v.indexOf("-");
+    const core = (dash >= 0 ? v.slice(0, dash) : v)
+      .split(".")
+      .map((n) => Number.parseInt(n, 10));
+    const pre = dash >= 0 ? v.slice(dash + 1) : "";
+    return { core, pre };
+  };
+  const a = splitVer(cur);
+  const b = splitVer(lat);
+  for (let i = 0; i < 3; i++) {
+    const diff = (b.core[i] ?? 0) - (a.core[i] ?? 0);
+    if (diff !== 0) return diff > 0;
+  }
+  if (!a.pre && !b.pre) return false;
+  if (a.pre && !b.pre) return true;
+  if (!a.pre && b.pre) return false;
+  return b.pre.localeCompare(a.pre, undefined, { numeric: true }) > 0;
+}
+
+export async function fetchLatestCliVersion(
+  signal?: AbortSignal,
+): Promise<string> {
+  const timeoutSignal = AbortSignal.timeout(12000);
+  const combined = signal
+    ? AbortSignal.any([signal, timeoutSignal])
+    : timeoutSignal;
+  const res = await fetch(LATEST_RELEASE_URL, {
+    method: "GET",
+    signal: combined,
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const text = (await res.text()).trim();
+  const ver = extractSemver(text);
+  if (!ver) {
+    throw new Error(`Invalid version response: "${text.slice(0, 80)}"`);
+  }
+  return ver;
+}
+
 export function resolveExecutable(host: HostLike): string | null {
   const configuredPath =
     typeof host.config.binaryPath === "string"
       ? host.config.binaryPath.trim()
       : undefined;
+  const platform = normalizePlatform(host.platform);
+  const home = realUserHomeDir(host);
+  const extraDirs =
+    platform === "win32"
+      ? [path.join(home, "AppData", "Local", "codebuddy", "bin")]
+      : [
+          path.join(home, ".local", "bin"),
+          path.join(home, ".codebuddy", "bin"),
+          "/opt/homebrew/bin",
+          "/usr/local/bin",
+        ];
   return findExecutable("codebuddy", {
     configuredPath: configuredPath || undefined,
     alternates: ["codebuddy-code", "cbc"],
     env: host.env,
+    extraDirs,
   });
+}
+
+function runManagedCommand(
+  command: string,
+  args: string[],
+  opts: {
+    env: Record<string, string | undefined>;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  },
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const timeoutMs = opts.timeoutMs ?? 180000;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    const proc = spawnManagedCli(command, args, {
+      env: opts.env,
+      stdin: "ignore",
+      stderr: "pipe",
+    });
+
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      fn();
+    };
+
+    const onAbort = () => {
+      proc.terminate();
+      finish(() => reject(new Error("Cancelled.")));
+    };
+    if (opts.signal?.aborted) {
+      onAbort();
+      return;
+    }
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      proc.terminate();
+      finish(() => reject(new Error("Command timed out.")));
+    }, timeoutMs);
+
+    proc.onStdout((chunk) => {
+      stdout = (stdout + chunk).slice(-16000);
+    });
+    proc.onStderr((chunk) => {
+      stderr = (stderr + chunk).slice(-16000);
+    });
+    proc.onError((err) => {
+      finish(() => reject(err));
+    });
+    proc.onClose((code) => {
+      finish(() => resolve({ code, stdout, stderr }));
+    });
+  });
+}
+
+export interface CliUpdateExecResult {
+  ok: boolean;
+  updated: boolean;
+  version: string | null;
+  error: string | null;
+}
+
+export async function runCliNativeInstall(
+  host: HostLike,
+  signal?: AbortSignal,
+): Promise<CliUpdateExecResult> {
+  const platform = normalizePlatform(host.platform);
+  const cmd = platform === "win32" ? "powershell.exe" : "bash";
+  const args =
+    platform === "win32"
+      ? [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          `irm ${NATIVE_INSTALL_PS1_URL} | iex`,
+        ]
+      : ["-c", `curl -fsSL ${NATIVE_INSTALL_SH_URL} | bash`];
+  const { code, stdout, stderr } = await runManagedCommand(cmd, args, {
+    env: host.env,
+    signal,
+    timeoutMs: 180000,
+  });
+  const combined = `${stderr}\n${stdout}`.trim();
+  if (code !== 0) {
+    return {
+      ok: false,
+      updated: false,
+      version: null,
+      error: combined.split(/\r?\n/).slice(-3).join(" ").trim() || `Exit code ${code}`,
+    };
+  }
+  const exe = resolveExecutable(host);
+  const version = exe ? await readCliVersion(exe, host.env) : null;
+  return {
+    ok: Boolean(exe),
+    updated: Boolean(exe),
+    version,
+    error: exe ? null : "Installer completed but codebuddy binary was not found.",
+  };
+}
+
+export async function runCliSelfUpdate(
+  host: HostLike,
+  executable: string,
+  signal?: AbortSignal,
+): Promise<CliUpdateExecResult> {
+  const { code, stdout, stderr } = await runManagedCommand(
+    executable,
+    ["update"],
+    {
+      env: host.env,
+      signal,
+      timeoutMs: 180000,
+    },
+  );
+  let parsedJson: {
+    success?: boolean;
+    version?: string;
+    updated?: boolean;
+    error?: string;
+  } | null = null;
+  const jsonMatch = stdout.match(/\{[\s\S]*\}\s*$/);
+  if (jsonMatch) {
+    try {
+      parsedJson = JSON.parse(jsonMatch[0]) as typeof parsedJson;
+    } catch {
+      parsedJson = null;
+    }
+  }
+  const combined = `${stderr}\n${stdout}`.trim();
+  if (code !== 0 || parsedJson?.success === false) {
+    const errText =
+      parsedJson?.error ||
+      combined.split(/\r?\n/).slice(-3).join(" ").trim() ||
+      `Exit code ${code}`;
+    return {
+      ok: false,
+      updated: false,
+      version: null,
+      error: errText,
+    };
+  }
+  const freshExe = resolveExecutable(host) ?? executable;
+  const version =
+    extractSemver(parsedJson?.version) ??
+    (await readCliVersion(freshExe, host.env));
+  return {
+    ok: true,
+    updated: parsedJson?.updated !== false,
+    version,
+    error: null,
+  };
 }
 
 function extraArgsFromConfig(host: HostLike): string[] {
@@ -964,7 +1203,7 @@ export async function probeCodeBuddySession(
       params: {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: "baocode-codebuddy-code", version: "0.9.9" },
+        clientInfo: { name: "baocode-codebuddy-code", version: "0.10.0" },
       },
     });
   });
@@ -1132,7 +1371,7 @@ export async function signInCodeBuddyOAuth(
       params: {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: "baocode-codebuddy-code", version: "0.9.9" },
+        clientInfo: { name: "baocode-codebuddy-code", version: "0.10.0" },
       },
     });
   });
