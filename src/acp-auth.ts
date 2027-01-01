@@ -273,14 +273,11 @@ function spawnManagedCli(
       closeListeners.push(cb);
     },
     terminate() {
-      if (terminating || child.exitCode !== null || !child.pid) return;
+      if (terminating || child.exitCode !== null || child.signalCode !== null || !child.pid) return;
       terminating = true;
       try {
         if (process.platform === "win32") {
-          spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-            stdio: "ignore",
-            windowsHide: true,
-          });
+          child.kill();
         } else {
           child.kill("SIGTERM");
         }
@@ -1203,7 +1200,7 @@ export async function probeCodeBuddySession(
       params: {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: "baocode-codebuddy-code", version: "0.10.0" },
+        clientInfo: { name: "baocode-codebuddy-code", version: "0.10.1" },
       },
     });
   });
@@ -1371,7 +1368,7 @@ export async function signInCodeBuddyOAuth(
       params: {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: "baocode-codebuddy-code", version: "0.10.0" },
+        clientInfo: { name: "baocode-codebuddy-code", version: "0.10.1" },
       },
     });
   });

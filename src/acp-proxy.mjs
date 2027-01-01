@@ -11,20 +11,49 @@ const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
 const child = spawn(command, args, {
   stdio: ["pipe", "pipe", "pipe"],
   shell: useShell,
+  windowsHide: true,
   env: process.env,
 });
 
 let closing = false;
-function killChildTree() {
-  if (closing || child.exitCode !== null || !child.pid) return;
+let stdinEndTimer = null;
+let forceKillTimer = null;
+
+function clearTimers() {
+  if (stdinEndTimer) {
+    clearTimeout(stdinEndTimer);
+    stdinEndTimer = null;
+  }
+  if (forceKillTimer) {
+    clearTimeout(forceKillTimer);
+    forceKillTimer = null;
+  }
+}
+
+function isChildAlive() {
+  return child.exitCode === null && child.signalCode === null && Boolean(child.pid);
+}
+
+function killChild() {
+  if (closing || !isChildAlive()) return;
   closing = true;
   try {
     if (process.platform === "win32") {
-      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-      });
+      // Terminate via the child's OS process handle (never PID-based taskkill,
+      // avoiding PID-reuse hazards; BaoCode's Job Object reaps descendants).
+      child.kill();
     } else {
       child.kill("SIGTERM");
+      forceKillTimer = setTimeout(() => {
+        if (isChildAlive()) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }, 1500);
+      forceKillTimer.unref?.();
     }
   } catch {
     try {
@@ -39,11 +68,13 @@ child.stdout.pipe(process.stdout);
 child.stderr.pipe(process.stderr);
 
 child.on("error", (err) => {
+  clearTimers();
   process.stderr.write(`acp-proxy: failed to spawn ${command}: ${err.message}\n`);
   process.exit(1);
 });
 
 child.on("close", (code) => {
+  clearTimers();
   process.exit(typeof code === "number" ? code : 0);
 });
 
@@ -108,8 +139,9 @@ process.stdin.on("end", () => {
   } catch {
     // ignore
   }
-  setTimeout(killChildTree, 1500).unref?.();
+  stdinEndTimer = setTimeout(killChild, 1500);
+  stdinEndTimer.unref?.();
 });
 
-process.on("SIGINT", killChildTree);
-process.on("SIGTERM", killChildTree);
+process.on("SIGINT", killChild);
+process.on("SIGTERM", killChild);

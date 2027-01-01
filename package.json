@@ -1,6 +1,6 @@
 {
   "name": "baocode-plugin-codebuddy-code",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Connect Tencent CodeBuddy Code CLI to BaoCode over ACP with isolated browser OAuth, API key slots, shared models.json custom models, and Credits quota tracking",
   "type": "module",
   "license": "MIT",
