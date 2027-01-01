@@ -1200,7 +1200,7 @@ export async function probeCodeBuddySession(
       params: {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: "baocode-codebuddy-code", version: "0.10.1" },
+        clientInfo: { name: "baocode-codebuddy-code", version: "0.10.2" },
       },
     });
   });
@@ -1368,7 +1368,7 @@ export async function signInCodeBuddyOAuth(
       params: {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: "baocode-codebuddy-code", version: "0.10.1" },
+        clientInfo: { name: "baocode-codebuddy-code", version: "0.10.2" },
       },
     });
   });

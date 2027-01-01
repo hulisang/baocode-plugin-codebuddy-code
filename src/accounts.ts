@@ -1578,9 +1578,19 @@ export class CodeBuddyAccountStore {
     return true;
   }
 
+  private normalizeStickyKey(sessionId?: string | null): string | null {
+    const trimmed = typeof sessionId === "string" ? sessionId.trim() : "";
+    if (!trimmed) return null;
+    // BaoCode >= 2.0.21 appends `#<gen>` to instanceId across release/recreate.
+    const normalized = trimmed.replace(/#\d+$/, "");
+    return normalized || trimmed;
+  }
+
   private rememberSticky(sessionId: string, accountId: string): void {
-    this.stickySessions.delete(sessionId);
-    this.stickySessions.set(sessionId, accountId);
+    const key = this.normalizeStickyKey(sessionId);
+    if (!key) return;
+    this.stickySessions.delete(key);
+    this.stickySessions.set(key, accountId);
     if (this.stickySessions.size > 1000) {
       const oldest = this.stickySessions.keys().next().value;
       if (oldest !== undefined) this.stickySessions.delete(oldest);
@@ -1641,8 +1651,9 @@ export class CodeBuddyAccountStore {
       return { accountId: (ready ?? available[0]).id, strategy };
     }
 
-    if (opts?.sessionId) {
-      const kept = this.stickySessions.get(opts.sessionId);
+    const stickyKey = this.normalizeStickyKey(opts?.sessionId);
+    if (stickyKey) {
+      const kept = this.stickySessions.get(stickyKey);
       if (kept) {
         const hit = available.find((a) => a.id === kept);
         if (hit) {
@@ -1669,8 +1680,8 @@ export class CodeBuddyAccountStore {
       picked = pool[idx];
     }
 
-    if (opts?.sessionId && picked) {
-      this.rememberSticky(opts.sessionId, picked.id);
+    if (stickyKey && picked) {
+      this.rememberSticky(stickyKey, picked.id);
     }
     return { accountId: picked?.id ?? null, strategy };
   }
@@ -1678,6 +1689,7 @@ export class CodeBuddyAccountStore {
   selectAccount(
     explicitAccountId?: string | null,
     advance = false,
+    sessionId?: string | null,
   ): AccountSlot | null {
     this.ensureLoaded();
     if (explicitAccountId && explicitAccountId.trim()) {
@@ -1693,7 +1705,10 @@ export class CodeBuddyAccountStore {
       if (active) return active;
       return enabled[0] ?? this.state.accounts[0] ?? null;
     }
-    const picked = this.selectAccountForHost({ strategy });
+    const picked = this.selectAccountForHost({
+      strategy,
+      sessionId: sessionId ?? undefined,
+    });
     return picked.accountId ? (this.find(picked.accountId) ?? null) : null;
   }
 
@@ -2321,10 +2336,11 @@ export async function resolveEnvForAccount(
   host: HostLike,
   explicitAccountId?: string | null,
   advanceBalance = false,
+  sessionId?: string | null,
 ): Promise<ResolvedLaunchEnv> {
   const store = accountStoreFor(host);
   await store.migrateLegacyCustomSlots(host);
-  const slot = store.selectAccount(explicitAccountId, advanceBalance);
+  const slot = store.selectAccount(explicitAccountId, advanceBalance, sessionId);
   const platform = normalizePlatform(host.platform);
 
   if (slot) {

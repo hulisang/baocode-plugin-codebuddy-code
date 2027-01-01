@@ -46,7 +46,7 @@ https://github.com/hulisang/baocode-plugin-codebuddy-code
 或直接按标签安装指定版本：
 
 ```text
-github:hulisang/baocode-plugin-codebuddy-code#v0.10.1
+github:hulisang/baocode-plugin-codebuddy-code#v0.10.2
 ```
 
 本地开发链接方式：

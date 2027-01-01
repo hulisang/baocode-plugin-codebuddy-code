@@ -545,6 +545,7 @@ export default {
       ctx.host as ExtendedHost,
       ctx.accountId ?? null,
       true,
+      ctx.sessionId ?? ctx.instanceId ?? null,
     );
     latestResolvedEnv = resolved;
     if (resolved.slot) {
@@ -554,17 +555,18 @@ export default {
     const session = await launchEnvStorage.run(resolved, () =>
       baseKernel.createSession(ctx),
     );
-    return {
-      ...session,
-      send(turn: Parameters<typeof session.send>[0], emit: Parameters<typeof session.send>[1]) {
-        return launchEnvStorage.run(resolved, () => session.send(turn, emit));
-      },
-      cancel() {
-        return launchEnvStorage.run(resolved, () => session.cancel());
-      },
-      dispose() {
-        return launchEnvStorage.run(resolved, () => session.dispose());
-      },
-    };
+    // Bind every session lifecycle method (including prepare/release/restart/select)
+    // to this session's resolved account environment so idle release -> wake and
+    // restart cycles in BaoCode >= 2.0.22 never bleed across concurrent accounts.
+    const wrapped: Record<string, unknown> = { ...session };
+    for (const [key, value] of Object.entries(session)) {
+      if (typeof value === "function") {
+        wrapped[key] = (...args: unknown[]) =>
+          launchEnvStorage.run(resolved, () =>
+            (value as (...a: unknown[]) => unknown).apply(session, args),
+          );
+      }
+    }
+    return wrapped as typeof session;
   },
 };
